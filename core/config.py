@@ -20,6 +20,11 @@ class LLMConfig(BaseModel):
     smart_model: str = "gpt-4o"
     enable_vision: bool = True
     compact_prompt: bool = True
+    enable_commentary: bool = True
+    commentary_prompt: str = (
+        "在 reasoning 中用简短自然的中文口语说明本步战术，并顺带流露一点真实的临场情绪"
+        "（逆风、吃瘪、被护盾/抗性恶心到或丝血翻盘时可以自然吐槽受苦，控制在 1-2 句内）。"
+    )
 
     def resolve_api_key(self) -> str:
         """Resolve API key from explicit config or configured environment variable."""
@@ -51,6 +56,8 @@ class EngineConfig(BaseModel):
 class RuntimeConfig(BaseModel):
     hotkey: str = "f8"
     default_adapter: str = "mock_rpg"
+    enable_overlay: bool = False
+    overlay_alpha: float = Field(default=0.86, ge=0.35, le=1.0)
     enable_console: bool = False
     console_port: int = Field(default=8780, ge=1, le=65535)
 

@@ -296,3 +296,37 @@ def test_interactive_console_directives_single_step_and_post_battle_review():
             assert "评分：A" in status["last_review"]["summary_text"]
     finally:
         server.shutdown()
+
+
+def test_commentary_prompt_injection_and_overlay_formatting():
+    from core.config import LLMConfig
+    from core.llm_client import OpenAICompatibleLLMClient
+    from core.overlay_ui import format_overlay_feed_item
+
+    adapter = MockRPGAdapter(boss_battle=True)
+    adapter.attach()
+    state = adapter.read_state()
+
+    client_on = OpenAICompatibleLLMClient(
+        LLMConfig(enable_commentary=True, commentary_prompt="吃瘪时自然吐槽受苦。")
+    )
+    msgs_on = client_on.build_messages(state)
+    assert "吃瘪时自然吐槽受苦。" in msgs_on[0]["content"]
+
+    client_off = OpenAICompatibleLLMClient(
+        LLMConfig(enable_commentary=False, commentary_prompt="吃瘪时自然吐槽受苦。")
+    )
+    msgs_off = client_off.build_messages(state)
+    assert "吃瘪时自然吐槽受苦。" not in msgs_off[0]["content"]
+
+    header, body = format_overlay_feed_item(
+        {
+            "turn": 4,
+            "action_name": "兰斯·鬼畜攻击",
+            "target_id": "enemy_0",
+            "reasoning": "这破盾怎么还剩一层啊！先砸下去再说！",
+            "from_plan_queue": False,
+        }
+    )
+    assert header == "T4 · 兰斯·鬼畜攻击 → enemy_0"
+    assert "破盾" in body

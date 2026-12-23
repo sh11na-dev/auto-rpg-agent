@@ -127,6 +127,8 @@ class OpenAICompatibleLLMClient:
         )
         if game_rules.strip():
             system_prompt = f"{system_prompt}\nGame-specific rules:\n{game_rules.strip()}\n"
+        if self.config.enable_commentary and self.config.commentary_prompt.strip():
+            system_prompt = f"{system_prompt}\nCommentary style:\n{self.config.commentary_prompt.strip()}\n"
 
         state_json = state.to_prompt_json(compact=self.config.compact_prompt)
         user_text_parts = [

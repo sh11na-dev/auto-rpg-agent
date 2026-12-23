@@ -202,15 +202,26 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Start in standby mode until toggled on by hotkey or console",
     )
     parser.add_argument(
+        "--overlay",
+        action="store_true",
+        help="Launch always-on-top translucent desktop corner overlay (best for single-monitor play)",
+    )
+    parser.add_argument(
+        "--overlay-alpha",
+        type=float,
+        default=None,
+        help="Overlay translucency 0.35..1.0 (default: 0.86)",
+    )
+    parser.add_argument(
         "--console",
         action="store_true",
-        help="Launch local interactive web tactical console (live directives, step-once, review)",
+        help="Launch local interactive web tactical console (for dual-monitor / browser use)",
     )
     parser.add_argument(
         "--console-port",
         type=int,
         default=None,
-        help="Port for the interactive tactical console (default: 8780)",
+        help="Port for the interactive web console (default: 8780)",
     )
     parser.add_argument(
         "--review",
@@ -231,6 +242,10 @@ def cli(argv: Optional[list[str]] = None) -> int:
         config.engine.action_delay_seconds = max(0.0, args.delay)
     if args.review:
         config.engine.enable_post_battle_review = True
+    if args.overlay:
+        config.runtime.enable_overlay = True
+    if args.overlay_alpha is not None:
+        config.runtime.overlay_alpha = max(0.35, min(1.0, args.overlay_alpha))
     if args.console:
         config.runtime.enable_console = True
     if args.console_port is not None:
@@ -275,12 +290,17 @@ def cli(argv: Optional[list[str]] = None) -> int:
                 f"[bold cyan]待机中：按下 {config.runtime.hotkey.upper()} 开启 AI 托管（Ctrl+C 退出）。[/]"
             )
 
-    extra_line = f"\n交互战术控制台: [bold green]{console_url}[/]" if console_url else ""
+    extra_lines = []
+    if config.runtime.enable_overlay:
+        extra_lines.append(f"桌面置顶悬浮窗: [bold green]已开启 (alpha={config.runtime.overlay_alpha:.2f})[/]")
+    if console_url:
+        extra_lines.append(f"网页控制台: [bold green]{console_url}[/]")
+    extra_block = ("\n" + " | ".join(extra_lines)) if extra_lines else ""
     console.print(
         Panel(
             f"Adapter: [bold]{adapter.name}[/] | Strategy: [bold]{config.routing.strategy}[/] | "
             f"LLM Configured: [bold]{llm_client.is_configured()}[/] | "
-            f"Post-Battle Review: [bold]{config.engine.enable_post_battle_review}[/]{extra_line}",
+            f"Post-Battle Review: [bold]{config.engine.enable_post_battle_review}[/]{extra_block}",
             title="AutoRPG-Agent 启动",
             border_style="cyan",
         )
@@ -337,7 +357,32 @@ def cli(argv: Optional[list[str]] = None) -> int:
             )
             return 0 if adapter.is_alive() else 2
 
-        results = engine.run_loop(max_steps=max_steps, wait_when_idle=wait_when_idle)
+        if config.runtime.enable_overlay:
+            import threading
+            from core.overlay_ui import TacticalOverlayWindow
+
+            worker_results: list[StepResult] = []
+            worker_error: list[BaseException] = []
+
+            def _run_engine() -> None:
+                try:
+                    worker_results.extend(
+                        engine.run_loop(max_steps=max_steps, wait_when_idle=wait_when_idle)
+                    )
+                except BaseException as err:  # noqa: BLE001
+                    worker_error.append(err)
+
+            worker = threading.Thread(target=_run_engine, daemon=True)
+            worker.start()
+            overlay = TacticalOverlayWindow(engine=engine, alpha=config.runtime.overlay_alpha)
+            overlay.run()
+            engine.stop()
+            worker.join(timeout=2.0)
+            if worker_error:
+                raise worker_error[0]
+            results = worker_results
+        else:
+            results = engine.run_loop(max_steps=max_steps, wait_when_idle=wait_when_idle)
     except KeyboardInterrupt:
         console.print("\n[yellow]收到中断信号，已安全退出托管。[/]")
         return 0

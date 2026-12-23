@@ -26,8 +26,8 @@ python -m adapters.rance10.ain_inspector "C:\path\to\Rance10\Rance10.ain" --out 
 # 1. 安全安装 AutoRPG_R10.dll 并备份 Rance10.ain
 python -m adapters.rance10.installer install "C:\path\to\Rance10"
 
-# 2. 启动 AutoRPG-Agent + 交互战术控制台 + 战后 AI 复盘（推荐先带 --start-paused 单步测试）
-python main.py --adapter rance10 --game-dir "C:\path\to\Rance10" --console --review --start-paused
+# 2. 启动 AutoRPG-Agent + 置顶半透明小浮窗（单屏推荐）+ 战后复盘
+python main.py --adapter rance10 --game-dir "C:\path\to\Rance10" --overlay --review --start-paused
 
 # 3. 随时一键逐字节还原游戏文件
 python -m adapters.rance10.installer uninstall "C:\path\to\Rance10"

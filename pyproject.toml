@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "auto-rpg-agent"
+version = "0.1.0"
+description = "Decoupled AI auto-battle framework for single-player RPGs"
+readme = "SPEC.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.7.0",
+    "pyyaml>=6.0.1",
+    "openai>=1.40.0",
+    "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pyte>=0.8.2",
+    "mcp>=1.2.0",
+]
+dcss = [
+    "pyte>=0.8.2",
+]
+mcp = [
+    "mcp>=1.2.0",
+]
+windows = [
+    "keyboard>=0.13.5",
+    "pymem>=1.13.1",
+    "pyautogui>=0.9.54",
+    "pillow>=10.0.0",
+]
+
+[project.scripts]
+auto-rpg = "main:cli"
+auto-rpg-mcp = "mcp_server:cli"
+auto-rpg-rm-install = "adapters.rpgmaker_mvz.installer:cli"
+
+[tool.setuptools.packages.find]
+include = ["core*", "adapters*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

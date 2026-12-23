@@ -1,0 +1,87 @@
+"""Configuration schema and YAML/environment loader."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal, Optional
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class LLMConfig(BaseModel):
+    base_url: str = "https://api.openai.com/v1"
+    api_key_env: str = "OPENAI_API_KEY"
+    api_key: str = ""
+    timeout_seconds: float = 30.0
+    temperature: float = 0.2
+    fast_model: str = "gpt-4o-mini"
+    smart_model: str = "gpt-4o"
+    enable_vision: bool = True
+    compact_prompt: bool = True
+
+    def resolve_api_key(self) -> str:
+        """Resolve API key from explicit config or configured environment variable."""
+        if self.api_key and not self.api_key.startswith("${"):
+            return self.api_key.strip()
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env, "").strip()
+        return ""
+
+
+class RoutingConfig(BaseModel):
+    strategy: Literal["auto", "heuristic", "fast_llm", "smart_llm"] = "auto"
+    use_fast_llm_for_normal: bool = True
+
+
+class EngineConfig(BaseModel):
+    poll_interval_seconds: float = Field(default=0.2, ge=0.0)
+    action_delay_seconds: float = Field(default=0.3, ge=0.0)
+    max_retries: int = Field(default=2, ge=0, le=5)
+    max_recent_events: int = Field(default=12, ge=0, le=100)
+    enable_turn_plan: bool = True
+    max_plan_steps: int = Field(default=6, ge=1, le=12)
+    max_stalled_steps: int = Field(default=3, ge=1, le=20)
+    max_session_tokens: Optional[int] = Field(default=None, ge=100)
+    max_session_cost_usd: Optional[float] = Field(default=1.0, gt=0.0)
+
+
+class RuntimeConfig(BaseModel):
+    hotkey: str = "f8"
+    default_adapter: str = "mock_rpg"
+
+
+class KnowledgeConfig(BaseModel):
+    enabled: bool = True
+    enable_online_wiki: bool = False
+    online_lookup_boss_only: bool = True
+    wiki_timeout_seconds: float = Field(default=3.0, ge=0.5, le=15.0)
+    cache_dir: str = ".cache/codex"
+
+
+class AppConfig(BaseModel):
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    routing: RoutingConfig = Field(default_factory=RoutingConfig)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
+    knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+
+
+def load_config(path: Optional[str | Path] = None) -> AppConfig:
+    """Load AppConfig from a YAML file, falling back to defaults if absent."""
+    if path is None:
+        default_path = Path("config.yaml")
+        if not default_path.exists():
+            return AppConfig()
+        path = default_path
+
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Config file not found: {cfg_path}")
+
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config file must contain a YAML mapping: {cfg_path}")
+
+    return AppConfig.model_validate(raw)

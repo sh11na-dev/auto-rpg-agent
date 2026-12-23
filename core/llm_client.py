@@ -1,0 +1,313 @@
+"""OpenAI-compatible LLM client with structured outputs, JSON fallback, Turn Plan, usage, and vision."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, List, Optional, Tuple, Type, TypeVar
+
+from openai import OpenAI
+from pydantic import BaseModel
+
+from core.config import LLMConfig
+from core.protocol import ActionCommand, ActionPlan, BattleState
+from core.usage import TokenUsage, estimate_tokens
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+BASE_SYSTEM_PROMPT = """You are AutoRPG-Agent, a tactical AI playing a single-player turn-based RPG strictly within the game's rules.
+
+Your goal is to win efficiently while keeping allies alive and respecting all resource, cooldown, and targeting constraints.
+
+Hard constraints:
+1. You MUST pick `action_id` from `available_actions` where `usable` is `true` (and `remaining_uses` is null or > 0).
+2. If the chosen action has a non-empty `valid_targets` list, `target_id` MUST be one of those exact IDs.
+3. If `valid_targets` is omitted or empty (AoE, self/party buff, auto-target, or end_turn), `target_id` MUST be `null`.
+4. Read `recent_events`, enemy `intent`, `buffs`, `shield`, `resources`, and `extra_context` carefully before deciding.
+5. Output ONLY valid JSON matching this exact schema:
+   {"reasoning": "concise tactical explanation", "action_id": "...", "target_id": null or "..."}
+"""
+
+PLAN_SYSTEM_PROMPT = """You are AutoRPG-Agent, a tactical AI playing a single-player turn-based RPG strictly within the game's rules.
+
+Your goal is to plan an optimal ordered sequence of actions for the CURRENT player turn (enemies will not act until this turn ends or `end_turn` is executed).
+
+Hard constraints:
+1. Output 1 to {max_steps} consecutive steps in `steps` that can be legally executed in order starting from the current resources and skill limits.
+2. Track AP / resource costs and per-turn skill uses across steps (do NOT repeat the same 1-per-turn skill twice, and do NOT exceed available AP).
+3. Each step's `action_id` must be currently usable (or remain legal when reached), and `target_id` must match `valid_targets` (or MUST be `null` whenever `valid_targets` is omitted or empty).
+4. Include `end_turn` as the final step once AP is spent or no productive actions remain. If an outcome is uncertain (e.g., may kill target early), keep the sequence concise—the engine automatically re-validates every step before executing it.
+5. Output ONLY valid JSON matching this exact schema:
+   {{"reasoning": "turn-level tactical plan", "steps": [{{"reasoning": "step reason", "action_id": "...", "target_id": null or "..."}}]}}
+"""
+
+
+def _extract_json_object(raw_text: str) -> str:
+    """Extract JSON payload even if a model wraps it in markdown fences."""
+    text = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if fence_match:
+        return fence_match.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _extract_usage(response: Any, prompt_text_fallback: str, output_text_fallback: str) -> TokenUsage:
+    """Extract exact token usage from OpenAI-compatible responses, with clean fallback estimation."""
+    usage = getattr(response, "usage", None)
+    if usage is not None:
+        prompt_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+        total_tok = int(getattr(usage, "total_tokens", 0) or (prompt_tok + completion_tok))
+        cached_tok = 0
+        details = getattr(usage, "prompt_tokens_details", None)
+        if details is not None:
+            cached_tok = int(getattr(details, "cached_tokens", 0) or 0)
+        elif hasattr(usage, "prompt_cache_hit_tokens"):
+            cached_tok = int(getattr(usage, "prompt_cache_hit_tokens", 0) or 0)
+        if prompt_tok or completion_tok or total_tok:
+            return TokenUsage(
+                prompt_tokens=prompt_tok,
+                completion_tokens=completion_tok,
+                cached_tokens=cached_tok,
+                total_tokens=total_tok,
+                estimated=False,
+            )
+
+    est_in = estimate_tokens(prompt_text_fallback)
+    est_out = estimate_tokens(output_text_fallback)
+    return TokenUsage(
+        prompt_tokens=est_in,
+        completion_tokens=est_out,
+        total_tokens=est_in + est_out,
+        estimated=True,
+    )
+
+
+class OpenAICompatibleLLMClient:
+    """LLM client supporting OpenAI, Gemini (OpenAI endpoint), DeepSeek, and Ollama."""
+
+    def __init__(self, config: LLMConfig, client: Optional[OpenAI] = None) -> None:
+        self.config = config
+        self._explicit_client = client
+        self._client: Optional[OpenAI] = client
+
+    def is_configured(self) -> bool:
+        if self._explicit_client is not None:
+            return True
+        if "localhost" in self.config.base_url or "127.0.0.1" in self.config.base_url:
+            return True
+        return bool(self.config.resolve_api_key())
+
+    def _get_client(self) -> OpenAI:
+        if self._client is None:
+            api_key = self.config.resolve_api_key() or "ollama"
+            self._client = OpenAI(
+                api_key=api_key,
+                base_url=self.config.base_url,
+                timeout=self.config.timeout_seconds,
+            )
+        return self._client
+
+    def build_messages(
+        self,
+        state: BattleState,
+        game_rules: str = "",
+        retry_feedback: Optional[List[str]] = None,
+        plan_mode: bool = False,
+        max_plan_steps: int = 6,
+    ) -> List[dict[str, Any]]:
+        """Construct chat messages using compact JSON and optional battle screenshots."""
+        system_prompt = (
+            PLAN_SYSTEM_PROMPT.format(max_steps=max_plan_steps)
+            if plan_mode
+            else BASE_SYSTEM_PROMPT
+        )
+        if game_rules.strip():
+            system_prompt = f"{system_prompt}\nGame-specific rules:\n{game_rules.strip()}\n"
+
+        state_json = state.to_prompt_json(compact=self.config.compact_prompt)
+        user_text_parts = [
+            "Current BattleState JSON:",
+            state_json,
+            (
+                f"Return an ActionPlan JSON of 1..{max_plan_steps} ordered steps for this turn."
+                if plan_mode
+                else "Choose the single best legal action now."
+            ),
+        ]
+
+        if retry_feedback:
+            feedback_lines = "\n".join(f"- {msg}" for msg in retry_feedback)
+            user_text_parts.append(
+                "\nIMPORTANT: Your previous attempt(s) were rejected for invalid output:\n"
+                f"{feedback_lines}\n"
+                "Fix the mistake and return strictly legal JSON."
+            )
+
+        user_text = "\n\n".join(user_text_parts)
+
+        if self.config.enable_vision and state.screenshot_b64:
+            user_content: Any = [
+                {"type": "text", "text": user_text},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{state.screenshot_mime};base64,{state.screenshot_b64}",
+                    },
+                },
+            ]
+        else:
+            user_content = user_text
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+
+    def decide(
+        self,
+        state: BattleState,
+        model: str,
+        game_rules: str = "",
+        retry_feedback: Optional[List[str]] = None,
+    ) -> ActionCommand:
+        """Query the configured model and return a single ActionCommand."""
+        cmd, _ = self.decide_with_usage(
+            state=state,
+            model=model,
+            game_rules=game_rules,
+            retry_feedback=retry_feedback,
+        )
+        return cmd
+
+    def decide_with_usage(
+        self,
+        state: BattleState,
+        model: str,
+        game_rules: str = "",
+        retry_feedback: Optional[List[str]] = None,
+    ) -> Tuple[ActionCommand, TokenUsage]:
+        """Query the configured model and return (ActionCommand, TokenUsage)."""
+        messages = self.build_messages(
+            state=state,
+            game_rules=game_rules,
+            retry_feedback=retry_feedback,
+            plan_mode=False,
+        )
+        return self._invoke_structured(model=model, messages=messages, schema_cls=ActionCommand)
+
+    def decide_plan_with_usage(
+        self,
+        state: BattleState,
+        model: str,
+        game_rules: str = "",
+        retry_feedback: Optional[List[str]] = None,
+        max_plan_steps: int = 6,
+    ) -> Tuple[ActionPlan, TokenUsage]:
+        """Query the configured model for a same-turn multi-step ActionPlan + TokenUsage."""
+        messages = self.build_messages(
+            state=state,
+            game_rules=game_rules,
+            retry_feedback=retry_feedback,
+            plan_mode=True,
+            max_plan_steps=max_plan_steps,
+        )
+        return self._invoke_structured(model=model, messages=messages, schema_cls=ActionPlan)
+
+    def _invoke_structured(
+        self,
+        model: str,
+        messages: List[dict[str, Any]],
+        schema_cls: Type[TModel],
+    ) -> Tuple[TModel, TokenUsage]:
+        client = self._get_client()
+        prompt_text_fallback = self._flatten_messages_text(messages)
+
+        parse_fn = getattr(client.chat.completions, "parse", None)
+        if parse_fn is None and hasattr(client, "beta"):
+            parse_fn = getattr(client.beta.chat.completions, "parse", None)
+
+        if callable(parse_fn):
+            try:
+                parsed_resp = parse_fn(
+                    model=model,
+                    messages=messages,
+                    temperature=self.config.temperature,
+                    response_format=schema_cls,
+                )
+                msg = parsed_resp.choices[0].message
+                parsed = getattr(msg, "parsed", None)
+                raw_content = getattr(msg, "content", None) or ""
+                if isinstance(parsed, schema_cls):
+                    out_fallback = raw_content or parsed.model_dump_json()
+                    return parsed, _extract_usage(parsed_resp, prompt_text_fallback, out_fallback)
+                if raw_content.strip():
+                    result = schema_cls.model_validate_json(_extract_json_object(raw_content))
+                    return result, _extract_usage(parsed_resp, prompt_text_fallback, raw_content)
+            except Exception as parse_err:
+                if self._should_fallback_to_json_mode(parse_err):
+                    return self._decide_json_mode(client, model, messages, schema_cls, prompt_text_fallback)
+                raise
+
+        return self._decide_json_mode(client, model, messages, schema_cls, prompt_text_fallback)
+
+    def _decide_json_mode(
+        self,
+        client: OpenAI,
+        model: str,
+        messages: List[dict[str, Any]],
+        schema_cls: Type[TModel],
+        prompt_text_fallback: str,
+    ) -> Tuple[TModel, TokenUsage]:
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=self.config.temperature,
+                response_format={"type": "json_object"},
+            )
+        except Exception as err:
+            if self._should_fallback_to_json_mode(err):
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=self.config.temperature,
+                )
+            else:
+                raise
+
+        raw_content = response.choices[0].message.content or ""
+        if not raw_content.strip():
+            raise ValueError("LLM returned an empty response")
+        result = schema_cls.model_validate_json(_extract_json_object(raw_content))
+        return result, _extract_usage(response, prompt_text_fallback, raw_content)
+
+    @staticmethod
+    def _flatten_messages_text(messages: List[dict[str, Any]]) -> str:
+        parts: List[str] = []
+        for m in messages:
+            content = m.get("content", "")
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        parts.append(str(item.get("text", "")))
+        return "\n".join(parts)
+
+    @staticmethod
+    def _should_fallback_to_json_mode(err: Exception) -> bool:
+        msg = str(err).lower()
+        fallback_markers = (
+            "response_format",
+            "json_schema",
+            "structured",
+            "unsupported",
+            "not implemented",
+            "invalid_request_error",
+            "400",
+        )
+        return any(marker in msg for marker in fallback_markers)

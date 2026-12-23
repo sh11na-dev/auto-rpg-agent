@@ -1,0 +1,125 @@
+{
+  "game": "mock_rpg",
+  "game_rules": "类兰斯10回合制规则：1) 我方全队共享一条总HP；2) 每回合AP会递增刷新，未用完不结转；3) 每施放一个主动技能都会叠加Combo（每层使后续攻击伤害+15%），因此优先打0AP连击/军师增益再打高费主力技能；4) 敌人带有「物理壁障」时物理伤害减半，建议先用破盾突刺破除；5) 敌人处于「蓄力中」准备释放大招时，优先用「冲击波」打断或开启「绝对防壁」减伤保命。",
+  "enemies": {
+    "魔人·巴博拉": "开局携带物理壁障与300护盾，每2回合进入蓄力状态并在下回合释放2.4倍毁灭大招；优先破盾并在蓄力回合打断或开绝对防壁。",
+    "魔物术士": "攻击会给全队附加中毒（每回合损失6%最大HP），建议尽早清理。"
+  },
+  "statuses": {
+    "物理壁障": "受到的物理伤害减半；可被破盾突刺解除，或直接用魔法攻击无视。",
+    "中毒": "每回合结束时扣除全队 6% 最大生命值，可被希露治愈清除。",
+    "蓄力中": "下回合将释放超高倍率大招，务必用冲击波打断或开启绝对防壁。"
+  },
+  "skills": [
+    {
+      "action_id": "skill_0ap_jab",
+      "name": "零费突击",
+      "category": "attack",
+      "ap_cost": 0,
+      "max_uses": 99,
+      "per_turn_limit": 1,
+      "target_type": "single_enemy",
+      "base_damage": 110,
+      "damage_type": "physical",
+      "description": "0AP 物理单体轻击，基础伤害 110，并使本回合 Combo +1（适合垫连击）。",
+      "extra": {"power": 1.0}
+    },
+    {
+      "action_id": "skill_tactician",
+      "name": "军师指挥",
+      "category": "support",
+      "ap_cost": 0,
+      "max_uses": 2,
+      "per_turn_limit": 1,
+      "target_type": "none",
+      "description": "0AP 支援技，本场为我方附加「军师(+25%伤)」增益并使本回合 Combo +1。",
+      "extra": {"power": 1.5, "grants_attack_buff": true}
+    },
+    {
+      "action_id": "skill_breaker",
+      "name": "破盾突刺",
+      "category": "debuff",
+      "ap_cost": 1,
+      "max_uses": 4,
+      "per_turn_limit": 1,
+      "target_type": "single_enemy",
+      "base_damage": 140,
+      "damage_type": "physical",
+      "description": "1AP 单体技，直接击碎目标护盾并解除「物理壁障」，同时造成 140 伤害。",
+      "extra": {"power": 1.6, "breaks_barrier": true}
+    },
+    {
+      "action_id": "skill_barrier",
+      "name": "绝对防壁",
+      "category": "support",
+      "ap_cost": 1,
+      "max_uses": 3,
+      "per_turn_limit": 1,
+      "target_type": "none",
+      "description": "1AP 支援技，为我方展开「物理壁障」（下一次敌方回合所受伤害减免 60%）并获得 250 护盾。",
+      "extra": {"power": 2.0, "grants_barrier": true}
+    },
+    {
+      "action_id": "skill_stun",
+      "name": "冲击波",
+      "category": "debuff",
+      "ap_cost": 2,
+      "max_uses": 2,
+      "per_turn_limit": 1,
+      "target_type": "single_enemy",
+      "base_damage": 160,
+      "damage_type": "magic",
+      "description": "2AP 妨碍技，对单体造成 160 魔法伤害并附加「麻痹」，可直接打断敌人的蓄力大招。",
+      "extra": {"power": 2.1, "interrupts": true}
+    },
+    {
+      "action_id": "skill_heal",
+      "name": "希露治愈",
+      "category": "heal",
+      "ap_cost": 2,
+      "max_uses": 3,
+      "per_turn_limit": 1,
+      "target_type": "none",
+      "heal_ratio": 0.38,
+      "description": "2AP 回复技，恢复全队 38% 最大生命值并清除「中毒」状态。",
+      "extra": {"power": 2.5}
+    },
+    {
+      "action_id": "skill_aoe",
+      "name": "火焰风暴",
+      "category": "magic",
+      "ap_cost": 2,
+      "max_uses": 3,
+      "per_turn_limit": 1,
+      "target_type": "none",
+      "base_damage": 240,
+      "damage_type": "magic",
+      "description": "2AP 全体魔法攻击，对所有存活敌人造成 240 基础魔法伤害（无视物理壁障，受 Combo 加成）。",
+      "extra": {"power": 2.8, "is_aoe": true}
+    },
+    {
+      "action_id": "skill_rance_attack",
+      "name": "兰斯攻击",
+      "category": "attack",
+      "ap_cost": 2,
+      "max_uses": 4,
+      "per_turn_limit": 1,
+      "target_type": "single_enemy",
+      "base_damage": 380,
+      "damage_type": "physical",
+      "description": "2AP 强力单体物理必杀，造成 380 基础伤害（高度受益于 Combo；若目标有物理壁障则伤害减半）。",
+      "extra": {"power": 3.5}
+    },
+    {
+      "action_id": "end_turn",
+      "name": "结束回合",
+      "category": "end_turn",
+      "ap_cost": 0,
+      "max_uses": 999,
+      "per_turn_limit": 999,
+      "target_type": "none",
+      "description": "结束我方回合，进入敌方行动阶段并在下回合补充更多 AP。",
+      "extra": {"power": 0.0}
+    }
+  ]
+}

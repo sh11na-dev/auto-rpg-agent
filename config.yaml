@@ -1,0 +1,36 @@
+llm:
+  base_url: "https://api.openai.com/v1"
+  api_key_env: "OPENAI_API_KEY"
+  api_key: ""
+  timeout_seconds: 30.0
+  temperature: 0.2
+  fast_model: "gpt-4o-mini"
+  smart_model: "gpt-4o"
+  enable_vision: true
+  compact_prompt: true
+
+routing:
+  strategy: "auto"
+  use_fast_llm_for_normal: true
+
+engine:
+  poll_interval_seconds: 0.2
+  action_delay_seconds: 0.3
+  max_retries: 2
+  max_recent_events: 12
+  enable_turn_plan: true
+  max_plan_steps: 6
+  max_stalled_steps: 3
+  max_session_tokens: null
+  max_session_cost_usd: 1.0
+
+knowledge:
+  enabled: true
+  enable_online_wiki: false
+  online_lookup_boss_only: true
+  wiki_timeout_seconds: 3.0
+  cache_dir: ".cache/codex"
+
+runtime:
+  hotkey: "f8"
+  default_adapter: "mock_rpg"

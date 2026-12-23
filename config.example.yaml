@@ -1,0 +1,54 @@
+# AutoRPG-Agent Configuration Template
+# Copy to config.yaml or override API keys via environment variables.
+
+llm:
+  # Supported via OpenAI-compatible endpoints (OpenAI, Gemini, DeepSeek, Ollama, etc.)
+  base_url: "https://api.openai.com/v1"
+  # Prefer setting the env var specified below instead of committing raw keys
+  api_key_env: "OPENAI_API_KEY"
+  api_key: ""
+  timeout_seconds: 30.0
+  temperature: 0.2
+  # Models for tiered routing
+  fast_model: "gpt-4o-mini"
+  smart_model: "gpt-4o"
+  # Whether to include BattleState.screenshot_b64 when the adapter supplies one
+  enable_vision: true
+  # Compact JSON prompt serialization (saves ~35% input tokens with zero loss of info)
+  compact_prompt: true
+
+routing:
+  # "auto": fast_model for normal battles, smart_model for boss battles
+  # "heuristic": force local heuristic rules (offline, 0 tokens; also used as fallback)
+  # "fast_llm": always use fast_model
+  # "smart_llm": always use smart_model
+  strategy: "auto"
+  # In "auto" mode, true = use fast_llm on normal battles (default); set false to optimize with local rules later
+  use_fast_llm_for_normal: true
+
+engine:
+  poll_interval_seconds: 0.3
+  action_delay_seconds: 0.5
+  max_retries: 2
+  max_recent_events: 12
+  # Multi-step same-turn planning (auto-enabled on turn-batchable games like Rance 10 / MockRPG)
+  enable_turn_plan: true
+  max_plan_steps: 6
+  # Circuit breaker: halt if battle state stays unchanged for N consecutive actions
+  max_stalled_steps: 3
+  # Optional hard session caps to prevent runaway API spend (set null to disable)
+  max_session_tokens: null
+  max_session_cost_usd: 1.0
+
+knowledge:
+  # Automatically inject adapter codex.json notes (skills, items, bosses, statuses) into BattleState
+  enabled: true
+  # Optional: fetch missing boss/unique notes once from MediaWiki API and persist to cache_dir
+  enable_online_wiki: false
+  online_lookup_boss_only: true
+  wiki_timeout_seconds: 3.0
+  cache_dir: ".cache/codex"
+
+runtime:
+  hotkey: "f8"
+  default_adapter: "mock_rpg"

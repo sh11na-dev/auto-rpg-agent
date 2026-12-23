@@ -32,7 +32,11 @@ python3 -m adapters.rpgmaker_mvz.installer install "/path/to/你的RPGMaker游�
 
 ### 3. 进入游戏开打
 
-启动游戏进入任意战斗后，按 **`F8`** 开启 AI 托管；再次按 **`F8`** 立即交还控制权给玩家。
+* **桌面版（NW.js `Game.exe`）**：直接双击启动游戏，进入任意战斗后按 **`F8`** 开启 AI 托管；再次按 **`F8`** 立即交还控制权给玩家。
+* **网页版 / 浏览器运行（无 NW.js）**：插件会自动切换至 HTTP Fetch 桥接模式，只需用内置静态+桥接服务启动游戏目录，再用任意浏览器打开 `http://127.0.0.1:8765/`：
+  ```bash
+  python3 -m adapters.rpgmaker_mvz.web_bridge "/path/to/你的RPGMaker游戏根目录" --port 8765
+  ```
 
 ### 4. 一键卸载还原
 

@@ -91,7 +91,8 @@ globalThis.$dataSkills = {
 };
 
 globalThis.$dataItems = {
-  1: { id: 1, name: "生命药水", scope: 7, hitType: 0, damage: { type: 3 }, description: "回复一名队友 150 HP。" },
+  1: { id: 1, name: "生命药水", occasion: 0, scope: 7, hitType: 0, damage: { type: 3 }, description: "回复一名队友 150 HP。" },
+  2: { id: 2, name: "城门钥匙", occasion: 3, scope: 0, hitType: 0, damage: { type: 0 }, description: "仅剧情使用的钥匙道具。" },
 };
 
 function makeAction(subject) {
@@ -111,6 +112,7 @@ function makeAction(subject) {
 function makeActor(name, hp, mhp, mp, mmp, skillIds, stypes) {
   const actor = {
     _name: name, hp, mhp, mp, mmp, tp: 25, _buffs: [0,0,0,0,0,0,0,0], _stateTurns: {}, _states: [],
+    _lastBattleSkill: null,
     name() { return this._name; },
     isAlive() { return this.hp > 0; },
     maxTp() { return 100; },
@@ -121,6 +123,8 @@ function makeActor(name, hp, mhp, mp, mmp, skillIds, stypes) {
     skills() { return skillIds.map((id) => globalThis.$dataSkills[id]); },
     skillMpCost(sk) { return sk.mpCost || 0; },
     skillTpCost(sk) { return sk.tpCost || 0; },
+    setLastBattleSkill(sk) { this._lastBattleSkill = sk; },
+    lastBattleSkill() { return this._lastBattleSkill; },
     canUse(obj) {
       if (!this.isAlive()) return false;
       if (obj.mpCost && this.mp < obj.mpCost) return false;
@@ -149,13 +153,15 @@ const enemies = [
   makeEnemy("哥布林A", 140, 140, 28),
   makeEnemy("哥布林B", 130, 130, 25),
 ];
-const itemCounts = { 1: 2 };
+const itemCounts = { 1: 2, 2: 1 };
+let lastPartyItem = null;
 
 globalThis.$gameParty = {
   battleMembers: () => actors,
   aliveMembers: () => actors.filter((a) => a.isAlive()),
-  battleItems: () => Object.keys(itemCounts).filter((k) => itemCounts[k] > 0).map((k) => globalThis.$dataItems[k]),
+  items: () => Object.keys(itemCounts).filter((k) => itemCounts[k] > 0).map((k) => globalThis.$dataItems[k]),
   numItems: (item) => itemCounts[item.id] || 0,
+  setLastItem: (item) => { lastPartyItem = item; },
 };
 
 let turnCount = 0;
@@ -243,11 +249,11 @@ function resolveTurn() {
 }
 
 globalThis.Scene_Battle = function () {
-  this._partyCommandWindow = { active: true };
+  this._partyCommandWindow = { active: true, deactivate() { this.active = false; } };
   this._actorCommandWindow = { active: false, deactivate() { this.active = false; } };
 };
 globalThis.Scene_Battle.prototype.commandFight = function () {
-  this._partyCommandWindow.active = false;
+  // Mirror real MV/MZ: commandFight does NOT deactivate _partyCommandWindow itself!
   actorIdx = actors.findIndex((a) => a.isAlive());
   this._actorCommandWindow.active = true;
 };
@@ -255,7 +261,10 @@ globalThis.Scene_Battle.prototype.selectNextCommand = function () {
   actorIdx += 1;
   while (actorIdx < actors.length && !actors[actorIdx].isAlive()) actorIdx += 1;
   if (actorIdx >= actors.length) {
-    resolveTurn();
+    // Only resolve turn if partyCommandWindow was properly deactivated (mirrors MV/MZ isAnyInputWindowActive)
+    if (!this._partyCommandWindow.active && !this._actorCommandWindow.active) {
+      resolveTurn();
+    }
   }
 };
 globalThis.Scene_Battle.prototype.update = function () {};
@@ -278,9 +287,10 @@ const timer = setInterval(() => {
     console.log(JSON.stringify({
       victory,
       turns: turnCount,
-      allies: actors.map((a) => ({ name: a.name(), hp: a.hp, mp: a.mp })),
+      allies: actors.map((a) => ({ name: a.name(), hp: a.hp, mp: a.mp, lastSkill: a.lastBattleSkill() && a.lastBattleSkill().id })),
       enemies: enemies.map((e) => ({ name: e.name(), hp: e.hp })),
       itemsLeft: itemCounts,
+      lastPartyItem: lastPartyItem && lastPartyItem.id,
     }));
     process.exit(victory ? 0 : 2);
   }
@@ -304,9 +314,11 @@ def test_real_nodejs_rpgmaker_plugin_end_to_end_victory(tmp_path: Path):
 
     router = DecisionRouter(RoutingConfig(strategy="heuristic"), "fast", "smart")
     seen_descriptions = []
+    seen_action_ids = set()
 
     def on_step(state, result):
         for act in state.available_actions:
+            seen_action_ids.add(act.action_id)
             if act.description:
                 seen_descriptions.append(act.description)
 
@@ -341,6 +353,83 @@ def test_real_nodejs_rpgmaker_plugin_end_to_end_victory(tmp_path: Path):
         assert steps >= 2
         # Verify RPG Maker escape codes (\C[2]) were cleaned from skill descriptions!
         assert any("对全体敌人" in d and "\\C[" not in d for d in seen_descriptions)
+        # Verify battle-usable item (occasion=0) was exposed while non-battle key item (occasion=3) was filtered out!
+        assert "item_1" in seen_action_ids
+        assert "item_2" not in seen_action_ids
+        # Verify setLastBattleSkill was recorded for third-party plugin compatibility!
+        assert any(a["lastSkill"] is not None for a in summary["allies"])
     finally:
         if node_proc.poll() is None:
             node_proc.kill()
+
+
+def test_web_bridge_http_server_state_and_seq_safe_commands(tmp_path: Path):
+    import urllib.request
+    from adapters.rpgmaker_mvz import start_web_bridge_server
+
+    mv_game = tmp_path / "web_mv_game"
+    (mv_game / "js" / "plugins").mkdir(parents=True)
+    (mv_game / "js" / "rpg_core.js").write_text("// mv", encoding="utf-8")
+    (mv_game / "js" / "plugins.js").write_text(SAMPLE_PLUGINS_JS, encoding="utf-8")
+    (mv_game / "index.html").write_text("<html><body>RM Web Test</body></html>", encoding="utf-8")
+
+    server, _thread, bridge_dir = start_web_bridge_server(mv_game, host="127.0.0.1", port=0)
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # 1. Static file & health endpoint
+        with urllib.request.urlopen(f"{base}/index.html") as resp:
+            assert resp.status == 200
+            assert "RM Web Test" in resp.read().decode("utf-8")
+        with urllib.request.urlopen(f"{base}/_autorpg/health") as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        # 2. Empty command returns 204
+        with urllib.request.urlopen(f"{base}/_autorpg/command?seq=1") as resp:
+            assert resp.status == 204
+
+        # 3. POST state writes state.json atomically
+        req = urllib.request.Request(
+            f"{base}/_autorpg/state",
+            data=json.dumps({"seq": 1, "awaiting_input": True, "engine": "rpgmaker_mvz"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            assert resp.status == 200
+        assert json.loads((bridge_dir / "state.json").read_text(encoding="utf-8"))["seq"] == 1
+
+        # 4. Command written by Python adapter is served only for matching seq
+        (bridge_dir / "command.json").write_text(
+            json.dumps({"seq": 1, "action_id": "skill_1", "target_id": "enemy_0"}), encoding="utf-8"
+        )
+        with urllib.request.urlopen(f"{base}/_autorpg/command?seq=2") as resp:
+            assert resp.status == 204
+        with urllib.request.urlopen(f"{base}/_autorpg/command?seq=1") as resp:
+            assert resp.status == 200
+            assert json.loads(resp.read().decode("utf-8"))["action_id"] == "skill_1"
+
+        # 5. DELETE with mismatched seq preserves newer command; matching seq removes it
+        del_wrong = urllib.request.Request(f"{base}/_autorpg/command?seq=99", method="DELETE")
+        with urllib.request.urlopen(del_wrong) as resp:
+            assert resp.status == 200
+        assert (bridge_dir / "command.json").exists()
+
+        del_ok = urllib.request.Request(f"{base}/_autorpg/command?seq=1", method="DELETE")
+        with urllib.request.urlopen(del_ok) as resp:
+            assert resp.status == 200
+        assert not (bridge_dir / "command.json").exists()
+
+        # 6. Stale command from seq=1 is evicted when seq=2 awaiting_input state is POSTed
+        (bridge_dir / "command.json").write_text(json.dumps({"seq": 1, "action_id": "old"}), encoding="utf-8")
+        req2 = urllib.request.Request(
+            f"{base}/_autorpg/state",
+            data=json.dumps({"seq": 2, "awaiting_input": True, "engine": "rpgmaker_mvz"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2) as resp:
+            assert resp.status == 200
+        assert not (bridge_dir / "command.json").exists()
+    finally:
+        server.shutdown()

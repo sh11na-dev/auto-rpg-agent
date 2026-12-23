@@ -33,13 +33,21 @@
  * @type boolean
  * @default true
  *
+ * @param httpBridgeUrl
+ * @text HTTP Bridge Base URL (Browser fallback)
+ * @desc Used automatically when running inside a web browser without Node.js fs (default: /_autorpg).
+ * @default /_autorpg
+ *
  * @help
  * AutoRPG_Bridge.js connects any standard turn-based RPG Maker MV or MZ game
  * to AutoRPG-Agent (both BYOK API mode and MCP Agent-window mode).
  *
+ * Supports both NW.js desktop exports (local filesystem bridge) and web/browser
+ * builds (automatic HTTP fetch bridge fallback).
+ *
  * How it works:
  * 1. Captures native Window_BattleLog lines in real time (zero OCR/memory hacks).
- * 2. When awaiting player battle input (and AI takeover is ON), writes an atomic
+ * 2. When awaiting player battle input (and AI takeover is ON), publishes an atomic
  *    `state.json` snapshot containing exact HP/MP/TP, buffs, enemies, and every
  *    legal skill/item with the game's original localized descriptions.
  * 3. Polls `command.json` written by AutoRPG-Agent and dispatches the chosen
@@ -61,20 +69,26 @@
     var TOGGLE_KEY = String(params.toggleKey || "F8").toLowerCase();
     var POLL_FRAMES = Math.max(1, parseInt(params.pollFrames || "6", 10) || 6);
     var INCLUDE_ITEMS = String(params.includeItems || "true").toLowerCase() !== "false";
+    var HTTP_BRIDGE_URL = String(params.httpBridgeUrl || "/_autorpg").replace(/\/+$/, "");
+    var AUTO_ADVANCE_MESSAGES = String(params.autoAdvanceMessages || "true").toLowerCase() !== "false";
 
     var isNwjs =
-        (typeof Utils !== "undefined" && typeof Utils.isNwjs === "function" && Utils.isNwjs()) ||
-        (typeof process !== "undefined" && process.versions && process.versions.node);
+        ((typeof Utils !== "undefined" && typeof Utils.isNwjs === "function" && Utils.isNwjs()) ||
+            (typeof process !== "undefined" && process.versions && process.versions.node)) &&
+        typeof require === "function";
 
-    if (!isNwjs || typeof require !== "function") {
-        console.warn("[AutoRPG_Bridge] Node/NW.js fs unavailable; bridge plugin inactive.");
+    var useHttpBridge = !isNwjs && typeof fetch === "function";
+
+    if (!isNwjs && !useHttpBridge) {
+        console.warn("[AutoRPG_Bridge] Neither Node/NW.js fs nor browser fetch is available; bridge inactive.");
         return;
     }
 
-    var fs = require("fs");
-    var path = require("path");
+    var fs = isNwjs ? require("fs") : null;
+    var path = isNwjs ? require("path") : null;
 
     function resolveBridgeDir() {
+        if (!isNwjs) return HTTP_BRIDGE_URL;
         if (path.isAbsolute(BRIDGE_DIR_PARAM)) {
             return BRIDGE_DIR_PARAM;
         }
@@ -96,29 +110,49 @@
     }
 
     var BRIDGE_DIR = resolveBridgeDir();
-    var STATE_PATH = path.join(BRIDGE_DIR, "state.json");
-    var STATE_TMP_PATH = path.join(BRIDGE_DIR, "state.tmp");
-    var COMMAND_PATH = path.join(BRIDGE_DIR, "command.json");
+    var STATE_PATH = isNwjs ? path.join(BRIDGE_DIR, "state.json") : HTTP_BRIDGE_URL + "/state";
+    var STATE_TMP_PATH = isNwjs ? path.join(BRIDGE_DIR, "state.tmp") : "";
+    var COMMAND_PATH = isNwjs ? path.join(BRIDGE_DIR, "command.json") : HTTP_BRIDGE_URL + "/command";
+    var httpPollInFlight = false;
+    var pendingHttpCommand = null;
 
     function ensureBridgeDir() {
-        if (!fs.existsSync(BRIDGE_DIR)) {
+        if (isNwjs && !fs.existsSync(BRIDGE_DIR)) {
             fs.mkdirSync(BRIDGE_DIR, { recursive: true });
         }
     }
 
     function writeJsonAtomic(targetPath, tmpPath, obj) {
-        ensureBridgeDir();
-        fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), "utf8");
-        fs.renameSync(tmpPath, targetPath);
+        if (isNwjs) {
+            ensureBridgeDir();
+            fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), "utf8");
+            fs.renameSync(tmpPath, targetPath);
+        } else if (useHttpBridge) {
+            fetch(STATE_PATH, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(obj)
+            }).catch(function () {
+                // Ignore transient network errors when agent server is offline
+            });
+        }
     }
 
-    function safeUnlink(filePath) {
-        try {
-            if (fs.existsSync(filePath)) {
-                fs.unlinkSync(filePath);
+    function safeUnlink(filePath, seq) {
+        if (isNwjs) {
+            try {
+                if (fs.existsSync(filePath)) {
+                    fs.unlinkSync(filePath);
+                }
+            } catch (_err) {
+                // Ignore transient lock errors
             }
-        } catch (_err) {
-            // Ignore transient lock errors
+        } else if (useHttpBridge && filePath === COMMAND_PATH) {
+            pendingHttpCommand = null;
+            var url = seq !== undefined && seq !== null
+                ? COMMAND_PATH + "?seq=" + encodeURIComponent(String(seq))
+                : COMMAND_PATH;
+            fetch(url, { method: "DELETE" }).catch(function () {});
         }
     }
 
@@ -383,12 +417,23 @@
             addSkillAction(sk, false);
         }
 
-        // 3. Battle consumables from $gameParty
-        if (INCLUDE_ITEMS && typeof $gameParty.battleItems === "function") {
-            var items = $gameParty.battleItems();
-            for (var itIdx = 0; itIdx < items.length; itIdx++) {
-                var item = items[itIdx];
+        // 3. Battle consumables from $gameParty (both MV & MZ expose $gameParty.items())
+        var rawItems = null;
+        if (INCLUDE_ITEMS) {
+            if (typeof $gameParty.items === "function") {
+                rawItems = $gameParty.items();
+            } else if (typeof $gameParty.battleItems === "function") {
+                rawItems = $gameParty.battleItems();
+            }
+        }
+        if (rawItems) {
+            for (var itIdx = 0; itIdx < rawItems.length; itIdx++) {
+                var item = rawItems[itIdx];
                 if (!item) continue;
+                // occasion: 0 = Always, 1 = Battle Screen, 2 = Menu Screen, 3 = Never
+                if (typeof item.occasion === "number" && item.occasion !== 0 && item.occasion !== 1) {
+                    continue;
+                }
                 var itemTargets = validTargetsForScope(item.scope, allies, enemies);
                 var itemNeedsTarget = item.scope === 1 || item.scope === 7 || item.scope === 9 || item.scope === 12;
                 var qty = $gameParty.numItems(item);
@@ -478,15 +523,32 @@
             return false;
         }
 
+        var activeActor = typeof BattleManager.actor === "function" ? BattleManager.actor() : null;
         var actionId = String(cmd.action_id);
         if (actionId.indexOf("skill_") === 0) {
             var skillId = parseInt(actionId.slice(6), 10);
             if (!skillId || isNaN(skillId)) return false;
             action.setSkill(skillId);
+            if (
+                activeActor &&
+                typeof activeActor.setLastBattleSkill === "function" &&
+                typeof $dataSkills !== "undefined" &&
+                $dataSkills[skillId]
+            ) {
+                activeActor.setLastBattleSkill($dataSkills[skillId]);
+            }
         } else if (actionId.indexOf("item_") === 0) {
             var itemId = parseInt(actionId.slice(5), 10);
             if (!itemId || isNaN(itemId)) return false;
             action.setItem(itemId);
+            if (
+                typeof $gameParty !== "undefined" &&
+                typeof $gameParty.setLastItem === "function" &&
+                typeof $dataItems !== "undefined" &&
+                $dataItems[itemId]
+            ) {
+                $gameParty.setLastItem($dataItems[itemId]);
+            }
         } else if (actionId === "guard") {
             action.setGuard();
         } else if (actionId === "attack") {
@@ -505,6 +567,7 @@
 
         // Deactivate any open command/selection windows cleanly before advancing
         var windowsToClose = [
+            scene._partyCommandWindow,
             scene._actorCommandWindow,
             scene._skillWindow,
             scene._itemWindow,
@@ -515,7 +578,9 @@
             var w = windowsToClose[i];
             if (w) {
                 if (typeof w.deactivate === "function") w.deactivate();
-                if (typeof w.hide === "function" && w !== scene._actorCommandWindow) w.hide();
+                if (typeof w.hide === "function" && w !== scene._actorCommandWindow && w !== scene._partyCommandWindow) {
+                    w.hide();
+                }
             }
         }
 
@@ -524,29 +589,68 @@
         } else if (typeof BattleManager.selectNextCommand === "function") {
             BattleManager.selectNextCommand();
         }
+        if (!BattleManager.isInputting() && typeof scene.endCommandSelection === "function") {
+            scene.endCommandSelection();
+        }
         return true;
+    }
+
+    function consumeParsedCommand(scene, cmd) {
+        if (!cmd || (cmd.seq !== undefined && cmd.seq !== bridge.waitingSeq)) {
+            return false;
+        }
+        var consumedSeq = bridge.waitingSeq;
+        var applied = applyCommandToScene(scene, cmd);
+        safeUnlink(COMMAND_PATH, consumedSeq);
+        bridge.waitingSeq = null;
+        if (applied) {
+            writeIdleState();
+        }
+        return applied;
     }
 
     function tryConsumeCommand(scene) {
         if (bridge.waitingSeq === null) return false;
-        if (!fs.existsSync(COMMAND_PATH)) return false;
-        try {
-            var raw = fs.readFileSync(COMMAND_PATH, "utf8");
-            if (!raw || !raw.trim()) return false;
-            var cmd = JSON.parse(raw);
-            if (cmd.seq !== undefined && cmd.seq !== bridge.waitingSeq) {
+
+        if (isNwjs) {
+            if (!fs.existsSync(COMMAND_PATH)) return false;
+            try {
+                var raw = fs.readFileSync(COMMAND_PATH, "utf8");
+                if (!raw || !raw.trim()) return false;
+                return consumeParsedCommand(scene, JSON.parse(raw));
+            } catch (_err) {
                 return false;
             }
-            var applied = applyCommandToScene(scene, cmd);
-            safeUnlink(COMMAND_PATH);
-            bridge.waitingSeq = null;
-            if (applied) {
-                writeIdleState();
-            }
-            return applied;
-        } catch (_err) {
-            return false;
         }
+
+        if (useHttpBridge) {
+            if (pendingHttpCommand) {
+                var readyCmd = pendingHttpCommand;
+                pendingHttpCommand = null;
+                return consumeParsedCommand(scene, readyCmd);
+            }
+            if (httpPollInFlight) return false;
+            httpPollInFlight = true;
+            var expectedSeq = bridge.waitingSeq;
+            fetch(COMMAND_PATH + "?seq=" + encodeURIComponent(String(expectedSeq)), {
+                method: "GET",
+                cache: "no-store"
+            })
+                .then(function (resp) {
+                    if (resp.status !== 200) return null;
+                    return resp.json();
+                })
+                .then(function (cmd) {
+                    httpPollInFlight = false;
+                    if (cmd && (cmd.seq === undefined || cmd.seq === bridge.waitingSeq)) {
+                        pendingHttpCommand = cmd;
+                    }
+                })
+                .catch(function () {
+                    httpPollInFlight = false;
+                });
+        }
+        return false;
     }
 
     // Hook Window_BattleLog to capture real-time combat text cleanly
@@ -566,6 +670,7 @@
             bridge.battleId = "rm_troop_" + troopId + "_" + bridge.battleCounter;
             bridge.recentEvents = [];
             bridge.waitingSeq = null;
+            bridge.msgPauseFrames = 0;
             safeUnlink(COMMAND_PATH);
             writeIdleState();
             return _BattleManager_setup.call(this, troopId, canEscape, canLose);
@@ -577,6 +682,7 @@
         var _Scene_Battle_terminate = Scene_Battle.prototype.terminate;
         Scene_Battle.prototype.terminate = function () {
             bridge.waitingSeq = null;
+            bridge.msgPauseFrames = 0;
             safeUnlink(COMMAND_PATH);
             writeIdleState();
             if (_Scene_Battle_terminate) {
@@ -595,7 +701,30 @@
                     bridge.waitingSeq = null;
                     writeIdleState();
                 }
+                bridge.msgPauseFrames = 0;
                 return;
+            }
+
+            // Auto-advance non-choice battle text pauses (e.g. "Slime appeared!" / victory banners)
+            if (
+                AUTO_ADVANCE_MESSAGES &&
+                this._messageWindow &&
+                this._messageWindow.pause &&
+                typeof $gameMessage !== "undefined" &&
+                (typeof $gameMessage.isChoice !== "function" || !$gameMessage.isChoice()) &&
+                (typeof $gameMessage.isNumberInput !== "function" || !$gameMessage.isNumberInput())
+            ) {
+                bridge.msgPauseFrames = (bridge.msgPauseFrames || 0) + 1;
+                if (bridge.msgPauseFrames >= 12) {
+                    bridge.msgPauseFrames = 0;
+                    this._messageWindow.pause = false;
+                    if (!this._messageWindow._textState && typeof this._messageWindow.terminateMessage === "function") {
+                        this._messageWindow.terminateMessage();
+                    }
+                }
+                return;
+            } else {
+                bridge.msgPauseFrames = 0;
             }
 
             if (typeof BattleManager === "undefined" || !BattleManager.isInputting()) {
@@ -611,6 +740,9 @@
                     this._partyCommandWindow.active &&
                     typeof this.commandFight === "function"
                 ) {
+                    if (typeof this._partyCommandWindow.deactivate === "function") {
+                        this._partyCommandWindow.deactivate();
+                    }
                     this.commandFight();
                 }
                 return;
@@ -630,7 +762,11 @@
             bridge.seq += 1;
             bridge.waitingSeq = bridge.seq;
             bridge.frameCount = 0;
-            safeUnlink(COMMAND_PATH);
+            if (isNwjs) {
+                safeUnlink(COMMAND_PATH);
+            } else {
+                pendingHttpCommand = null;
+            }
             try {
                 var envelope = buildBattleEnvelope(activeActor);
                 writeJsonAtomic(STATE_PATH, STATE_TMP_PATH, envelope);

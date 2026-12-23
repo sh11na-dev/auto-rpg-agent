@@ -78,6 +78,13 @@ class BattleSessionService:
                 game_dir=game_dir,
                 bridge_dir=None if game_dir else bridge_dir,
             )
+        elif adapter == "rance10":
+            from adapters.rance10 import Rance10BridgeAdapter
+
+            target_adapter = Rance10BridgeAdapter(
+                game_dir=game_dir,
+                bridge_dir=None if game_dir else bridge_dir,
+            )
         elif adapter == "dcss":
             from adapters.dcss import DCSSAdapter
 
@@ -85,7 +92,7 @@ class BattleSessionService:
         else:
             return {
                 "ok": False,
-                "error": f"Unsupported adapter '{adapter}'. Supported: mock_rpg, bridge, rpgmaker, dcss.",
+                "error": f"Unsupported adapter '{adapter}'. Supported: mock_rpg, bridge, rpgmaker, rance10, dcss.",
             }
 
         if not target_adapter.attach():

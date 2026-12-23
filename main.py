@@ -15,7 +15,8 @@ from adapters.base import BaseAdapter
 from adapters.bridge import FileBridgeAdapter
 from adapters.mock_rpg import MockRPGAdapter
 from core.config import AppConfig, load_config
-from core.engine import BattleEngine, StepResult
+from core.console_server import start_console_server
+from core.engine import BattleEngine, BattleReview, StepResult
 from core.llm_client import OpenAICompatibleLLMClient
 from core.protocol import BattleState
 from core.router import DecisionRouter
@@ -35,11 +36,30 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
             game_dir=args.game_dir,
             bridge_dir=None if args.game_dir else args.bridge_dir,
         )
+    if args.adapter == "rance10":
+        from adapters.rance10 import Rance10BridgeAdapter
+
+        return Rance10BridgeAdapter(
+            game_dir=args.game_dir,
+            bridge_dir=None if args.game_dir else args.bridge_dir,
+        )
     if args.adapter == "dcss":
         from adapters.dcss import DCSSAdapter
 
         return DCSSAdapter(seed=args.dcss_seed)
     raise ValueError(f"Unsupported adapter: {args.adapter}")
+
+
+def render_review(review: BattleReview) -> None:
+    """Display the optional post-battle tactical review in the terminal."""
+    cost_part = f" | Cost: ${review.cost_usd:.4f}" if review.cost_usd > 0 else ""
+    console.print(
+        Panel(
+            review.summary_text,
+            title=f"战后复盘评价 · {review.battle_id} ({review.turns} 回合 / {review.steps} 步{cost_part})",
+            border_style="magenta",
+        )
+    )
 
 
 def render_step(state: BattleState, result: StepResult) -> None:
@@ -122,7 +142,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument(
         "--adapter",
-        choices=["mock_rpg", "bridge", "rpgmaker", "dcss"],
+        choices=["mock_rpg", "bridge", "rpgmaker", "rance10", "dcss"],
         default="mock_rpg",
         help="Target game adapter",
     )
@@ -134,12 +154,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--bridge-dir",
         default="./bridge_io",
-        help="Directory for FileBridgeAdapter / RPGMakerBridgeAdapter state.json & command.json",
+        help="Directory for FileBridgeAdapter / RPGMaker / Rance10 state.json & command.json",
     )
     parser.add_argument(
         "--game-dir",
         default=None,
-        help="Root directory of an RPG Maker MV/MZ game (auto-resolves .autorpg_bridge)",
+        help="Root directory of an RPG Maker MV/MZ or Rance 10 game (auto-resolves .autorpg_bridge)",
     )
     parser.add_argument(
         "--dcss-seed",
@@ -179,7 +199,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--start-paused",
         action="store_true",
-        help="Start in standby mode until toggled on by hotkey",
+        help="Start in standby mode until toggled on by hotkey or console",
+    )
+    parser.add_argument(
+        "--console",
+        action="store_true",
+        help="Launch local interactive web tactical console (live directives, step-once, review)",
+    )
+    parser.add_argument(
+        "--console-port",
+        type=int,
+        default=None,
+        help="Port for the interactive tactical console (default: 8780)",
+    )
+    parser.add_argument(
+        "--review",
+        action="store_true",
+        help="Enable automatic AI post-battle tactical review after each battle",
     )
     return parser.parse_args(argv)
 
@@ -193,6 +229,12 @@ def cli(argv: Optional[list[str]] = None) -> int:
         config.routing.strategy = args.strategy
     if args.delay is not None:
         config.engine.action_delay_seconds = max(0.0, args.delay)
+    if args.review:
+        config.engine.enable_post_battle_review = True
+    if args.console:
+        config.runtime.enable_console = True
+    if args.console_port is not None:
+        config.runtime.console_port = args.console_port
 
     adapter = build_adapter(args)
     if not adapter.attach():
@@ -214,27 +256,38 @@ def cli(argv: Optional[list[str]] = None) -> int:
         llm_client=llm_client,
         knowledge_config=config.knowledge,
         on_step=render_step,
+        on_review=render_review,
     )
 
+    console_server = None
+    console_url = None
+    if config.runtime.enable_console:
+        console_server, _console_thread, console_url = start_console_server(
+            engine=engine, port=config.runtime.console_port
+        )
+
+    if args.start_paused:
+        engine.set_paused(True)
     if args.hotkey:
         hotkey_ok = register_hotkey(engine, config.runtime.hotkey)
         if hotkey_ok and args.start_paused:
-            engine.set_paused(True)
             console.print(
                 f"[bold cyan]待机中：按下 {config.runtime.hotkey.upper()} 开启 AI 托管（Ctrl+C 退出）。[/]"
             )
 
+    extra_line = f"\n交互战术控制台: [bold green]{console_url}[/]" if console_url else ""
     console.print(
         Panel(
             f"Adapter: [bold]{adapter.name}[/] | Strategy: [bold]{config.routing.strategy}[/] | "
-            f"LLM Configured: [bold]{llm_client.is_configured()}[/]",
+            f"LLM Configured: [bold]{llm_client.is_configured()}[/] | "
+            f"Post-Battle Review: [bold]{config.engine.enable_post_battle_review}[/]{extra_line}",
             title="AutoRPG-Agent 启动",
             border_style="cyan",
         )
     )
 
     max_steps = None if args.max_steps <= 0 else args.max_steps
-    wait_when_idle = args.adapter in ("bridge", "rpgmaker") or args.start_paused
+    wait_when_idle = args.adapter in ("bridge", "rpgmaker", "rance10") or args.start_paused
     results: list[StepResult] = []
 
     try:
@@ -289,6 +342,8 @@ def cli(argv: Optional[list[str]] = None) -> int:
         console.print("\n[yellow]收到中断信号，已安全退出托管。[/]")
         return 0
     finally:
+        if console_server is not None:
+            console_server.shutdown()
         close_fn = getattr(adapter, "close", None)
         if callable(close_fn):
             close_fn()

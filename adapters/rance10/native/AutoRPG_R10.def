@@ -1,0 +1,23 @@
+LIBRARY AutoRPG_R10.dll
+EXPORTS
+    BridgeVersion
+    SetEnabled
+    IsEnabled
+    PushTextByte
+    CommitBridgeDir
+    BeginState
+    SetResources
+    AddAlly
+    AddEnemy
+    AddBuff
+    AddAction
+    AddMetaInt
+    AddMetaText
+    AddEvent
+    CommitState
+    WriteIdle
+    PollCommand
+    GetCommandKind
+    GetCommandAction
+    GetCommandTarget
+    AckCommand

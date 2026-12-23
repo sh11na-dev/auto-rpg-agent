@@ -217,6 +217,38 @@ class OpenAICompatibleLLMClient:
         )
         return self._invoke_structured(model=model, messages=messages, schema_cls=ActionPlan)
 
+    def review_battle(
+        self,
+        battle_summary: str,
+        model: str,
+        game_rules: str = "",
+    ) -> Tuple[str, TokenUsage]:
+        """Generate a concise post-battle tactical debrief and improvement evaluation."""
+        client = self._get_client()
+        system_text = (
+            "你是一名简练犀利的 RPG 战后复盘教练。请根据刚结束的战斗记录，用中文给出 3-5 条简短复盘评价：\n"
+            "1. 整体表现评分（S/A/B/C）与一句话总结；\n"
+            "2. 关键胜负手或亮点操作；\n"
+            "3. 资源（AP/MP/道具/血线）或目标选择上可优化的失误；\n"
+            "4. 下一场类似战斗的战术建议。\n"
+            "不要复述原始 JSON，控制在 200 字以内。"
+        )
+        if game_rules.strip():
+            system_text += f"\n\n游戏背景规则：{game_rules.strip()}"
+        messages = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": battle_summary},
+        ]
+        prompt_fallback = self._flatten_messages_text(messages)
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.3,
+        )
+        text = (response.choices[0].message.content or "").strip()
+        usage = _extract_usage(response, prompt_fallback, text)
+        return text, usage
+
     def _invoke_structured(
         self,
         model: str,

@@ -1,0 +1,298 @@
+"""Tests for Rance 10 native HLL bridge (C/ctypes), AIN v12 parser/installer, directives, review, and console."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import shutil
+import struct
+import subprocess
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from adapters.mock_rpg import MockRPGAdapter
+from adapters.rance10 import (
+    Rance10BridgeAdapter,
+    build_battle_symbol_report,
+    encode_ain_bytes,
+    install_rance10_bridge,
+    parse_ain,
+    uninstall_rance10_bridge,
+)
+from adapters.rance10.ain_parser import AIN_INT, AIN_STRUCT, AIN_VOID
+from core.config import EngineConfig, RoutingConfig
+from core.console_server import start_console_server
+from core.engine import BattleEngine
+from core.protocol import ActionCommand
+from core.router import DecisionRouter
+from core.usage import TokenUsage
+
+
+def _build_synthetic_ain_v12() -> bytes:
+    """Create a spec-faithful AIN v12 binary (compressed as AI2) with VERS/CODE/FUNC/GLOB/STRT/HLL0."""
+    parts: list[bytes] = []
+
+    # VERS = 12
+    parts.append(b"VERS" + struct.pack("<i", 12))
+    # CODE = 8 dummy bytes
+    parts.append(b"CODE" + struct.pack("<I", 8) + b"\x00" * 8)
+
+    # FUNC: 1 battle function
+    func_buf = bytearray()
+    func_buf += struct.pack("<i", 1)
+    func_buf += struct.pack("<i", 0)  # address
+    func_buf += "BattleSelector@Run".encode("gbk") + b"\x00"
+    func_buf += struct.pack("<iii", AIN_INT, -1, 0)  # return type
+    func_buf += struct.pack("<iiii", 1, 1, 0, 0)  # nr_args=1, nr_vars=1, is_lambda=0, crc=0
+    # 1 local arg var (v12: name, name2, type(3 i32), has_initval)
+    func_buf += b"ap\x00\x00" + struct.pack("<iiii", AIN_INT, -1, 0, 0)
+    parts.append(b"FUNC" + bytes(func_buf))
+
+    # GLOB: 2 globals (BattleContext + TroopBonusParams)
+    glob_buf = bytearray()
+    glob_buf += struct.pack("<i", 2)
+    glob_buf += b"g_BattleContext\x00\x00" + struct.pack("<iiii", AIN_STRUCT, 0, 0, -1)
+    glob_buf += "部队等级加成".encode("gbk") + b"\x00\x00" + struct.pack("<iiii", AIN_INT, -1, 0, -1)
+    parts.append(b"GLOB" + bytes(glob_buf))
+
+    # STRT: 1 struct (BattleContext with 2 members)
+    strt_buf = bytearray()
+    strt_buf += struct.pack("<i", 1)
+    strt_buf += b"BattleContext\x00"
+    strt_buf += struct.pack("<iiii", 0, -1, -1, 2)  # nr_interfaces=0, ctor=-1, dtor=-1, nr_members=2
+    strt_buf += b"m_ap\x00\x00" + struct.pack("<iiii", AIN_INT, -1, 0, 0)
+    strt_buf += b"m_troop_bonus\x00\x00" + struct.pack("<iiii", AIN_INT, -1, 0, 0)
+    parts.append(b"STRT" + bytes(strt_buf))
+
+    # HLL0: 1 existing library ("SystemService")
+    hll_buf = bytearray()
+    hll_buf += struct.pack("<i", 1)
+    hll_buf += b"SystemService\x00"
+    hll_buf += struct.pack("<i", 1)
+    hll_buf += b"GetTime\x00" + struct.pack("<ii", AIN_INT, 0)
+    parts.append(b"HLL0" + bytes(hll_buf))
+
+    plain = b"".join(parts)
+    return encode_ain_bytes(plain, compress_ai2=True)
+
+
+def test_ain_v12_parser_inspector_and_safe_install_restore(tmp_path: Path):
+    game_dir = tmp_path / "Rance10"
+    game_dir.mkdir()
+    ain_path = game_dir / "Rance10.ain"
+    original_bytes = _build_synthetic_ain_v12()
+    original_sha = hashlib.sha256(original_bytes).hexdigest()
+    ain_path.write_bytes(original_bytes)
+
+    # 1. Verify precompiled 32-bit Windows DLL exists and is a valid PE binary
+    precompiled_dll = Path(__file__).resolve().parents[1] / "adapters" / "rance10" / "native" / "AutoRPG_R10.dll"
+    assert precompiled_dll.exists()
+    assert precompiled_dll.read_bytes()[:2] == b"MZ"
+
+    # 2. Parse & inspect battle symbols (including global troop level bonus)
+    parsed = parse_ain(ain_path, encoding="gbk")
+    assert parsed.version == 12
+    assert parsed.was_ai2 is True
+    assert len(parsed.functions) == 1
+    assert len(parsed.globals) == 2
+    assert len(parsed.structures) == 1
+    assert len(parsed.hll_libraries) == 1
+
+    report = build_battle_symbol_report(parsed)
+    assert any(g["name"] == "部队等级加成" for g in report["battle_globals"])
+    assert any(s["name"] == "BattleContext" for s in report["battle_structs"])
+    assert any(f["name"] == "BattleSelector@Run" for f in report["battle_functions"])
+
+    # 3. Safe install (idempotent HLL0 registration + backup)
+    res1 = install_rance10_bridge(game_dir, register_hll=True)
+    res2 = install_rance10_bridge(game_dir, register_hll=True)
+    assert res1["ok"] is True and res1["hll_library_index"] == 1
+    assert res2["ok"] is True and res2["hll_library_index"] == 1
+    assert (game_dir / "DLL" / "AutoRPG_R10.dll").exists()
+    assert (game_dir / "Rance10.ain.autorpg.bak").exists()
+
+    patched = parse_ain(ain_path, encoding="gbk")
+    assert [lib.name for lib in patched.hll_libraries] == ["SystemService", "AutoRPG_R10"]
+    assert len(patched.hll_libraries[1].functions) == 21
+
+    # 4. Uninstall restores Rance10.ain byte-for-byte
+    un = uninstall_rance10_bridge(game_dir)
+    assert un["ok"] is True and un["removed_dll"] is True and un["restored_ain_from_backup"] is True
+    assert un["ain_sha256"] == original_sha
+    assert ain_path.read_bytes() == original_bytes
+    assert not (game_dir / "DLL" / "AutoRPG_R10.dll").exists()
+
+
+@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not installed")
+def test_native_c_hll_bridge_roundtrip_with_troop_bonuses_and_buffs(tmp_path: Path):
+    c_src = Path(__file__).resolve().parents[1] / "adapters" / "rance10" / "native" / "AutoRPG_R10.c"
+    so_path = tmp_path / "libAutoRPG_R10.so"
+    subprocess.run(
+        ["gcc", "-shared", "-fPIC", "-O2", str(c_src), "-o", str(so_path)],
+        check=True,
+    )
+
+    lib = ctypes.CDLL(str(so_path))
+    assert lib.BridgeVersion() == 100
+
+    def push_text(channel: int, text: str) -> None:
+        lib.PushTextByte(channel, 0)
+        for b in text.encode("utf-8"):
+            lib.PushTextByte(channel, b)
+
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    push_text(8, str(bridge_dir))  # CH_BRIDGE_DIR
+    assert lib.CommitBridgeDir() == 1
+
+    # Game thread publishes a rich Rance 10 battle frame with troop bonuses + buffs + skills
+    seq = lib.BeginState(42, 3, 1)
+    assert seq == 1
+    lib.SetResources(5, 8, 2, 0)
+
+    push_text(0, "兰斯军团")
+    ally_idx = lib.AddAlly(1, 3200, 4000, 300)
+    push_text(3, "攻击强化")
+    lib.AddBuff(0, ally_idx, 2)
+
+    push_text(0, "魔人凯布利斯")
+    push_text(7, "2回合后全体大招")
+    enemy_idx = lib.AddEnemy(99, 8500, 12000, 2)
+    push_text(3, "物理耐性")
+    lib.AddBuff(1, enemy_idx, 50)
+
+    push_text(1, "希露·治愈光环")
+    push_text(2, "回复我方全体 900 HP 并净化异常。")
+    lib.AddAction(101, 2, 3, 1, 0)
+
+    push_text(1, "兰斯·鬼畜攻击")
+    push_text(2, "高倍率单体破盾攻击。")
+    lib.AddAction(102, 2, 2, 1, 1)
+
+    # Global troop bonuses
+    push_text(4, "部队等级加成ATK%")
+    lib.AddMetaInt(145)
+    push_text(4, "支援被动")
+    push_text(5, "全员初始AP+1")
+    lib.AddMetaText()
+
+    push_text(6, "第2回合：兰斯破除了魔人1层护盾")
+    lib.AddEvent()
+
+    assert lib.CommitState() == 1
+
+    # Python Rance10BridgeAdapter reads exact BattleState & sends command back
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    assert adapter.is_in_battle() is True
+    state = adapter.read_state()
+    assert state.is_boss_battle is True
+    assert state.resources["AP"] == 5 and state.resources["combo"] == 2
+    assert state.allies[0].name == "兰斯军团" and "攻击强化(2)" in state.allies[0].buffs
+    assert state.enemies[0].name == "魔人凯布利斯" and state.enemies[0].intent == "2回合后全体大招"
+    assert "部队等级加成ATK%=145" in state.extra_context
+    assert "全员初始AP+1" in state.extra_context
+
+    assert adapter.execute(ActionCommand(reasoning="破盾输出", action_id="skill_102", target_id="enemy_0")) is True
+
+    # Native HLL DLL polls and receives exact integer action_id + target_idx
+    assert lib.PollCommand() == 1
+    assert lib.GetCommandKind() == 1
+    assert lib.GetCommandAction() == 102
+    assert lib.GetCommandTarget() == 0
+    assert lib.AckCommand() == 1
+    assert adapter.is_in_battle() is False
+
+
+class _StubReviewLLM:
+    def __init__(self) -> None:
+        self.seen_extra_contexts: list[str] = []
+        self.review_calls: list[str] = []
+
+    def is_configured(self) -> bool:
+        return True
+
+    def decide_with_usage(self, state, model, game_rules="", retry_feedback=None):
+        self.seen_extra_contexts.append(state.extra_context)
+        usable = state.usable_actions()
+        act = next((a for a in usable if a.category == "attack"), usable[0])
+        tgt = act.valid_targets[0] if act.valid_targets else None
+        return (
+            ActionCommand(reasoning="按指令攻击", action_id=act.action_id, target_id=tgt),
+            TokenUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+
+    def review_battle(self, battle_summary: str, model: str, game_rules: str = ""):
+        self.review_calls.append(battle_summary)
+        return (
+            "评分：A。AP 分配稳健，建议下场提前留 1 点 AP 应对护盾。",
+            TokenUsage(prompt_tokens=150, completion_tokens=40, total_tokens=190),
+        )
+
+
+def test_interactive_console_directives_single_step_and_post_battle_review():
+    adapter = MockRPGAdapter(boss_battle=False)
+    assert adapter.attach() is True
+    stub_llm = _StubReviewLLM()
+    router = DecisionRouter(
+        RoutingConfig(strategy="fast_llm"),
+        fast_model="deepseek-chat",
+        smart_model="deepseek-chat",
+        llm_client=stub_llm,
+    )
+    reviews_seen = []
+    engine = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(
+            action_delay_seconds=0.0,
+            poll_interval_seconds=0.01,
+            enable_turn_plan=False,
+            enable_post_battle_review=True,
+        ),
+        llm_client=stub_llm,
+        on_review=lambda rev: reviews_seen.append(rev),
+    )
+
+    server, _thread, base_url = start_console_server(engine, host="127.0.0.1", port=0)
+    try:
+        # 1. Verify HTML console loads
+        with urllib.request.urlopen(base_url) as resp:
+            assert resp.status == 200
+            assert "AutoRPG-Agent" in resp.read().decode("utf-8")
+
+        # 2. Send persistent + one-turn directive via HTTP API
+        for payload in (
+            {"mode": "persistent", "text": "血量低于50%优先治疗"},
+            {"mode": "one_turn", "text": "本回合留AP破盾"},
+        ):
+            req = urllib.request.Request(
+                f"{base_url}api/directive",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+
+        # 3. Step 1 sees BOTH directives; Step 2 sees only persistent directive!
+        assert engine.step() is not None
+        assert engine.step() is not None
+        assert "血量低于50%优先治疗" in stub_llm.seen_extra_contexts[0]
+        assert "本回合留AP破盾" in stub_llm.seen_extra_contexts[0]
+        assert "血量低于50%优先治疗" in stub_llm.seen_extra_contexts[1]
+        assert "本回合留AP破盾" not in stub_llm.seen_extra_contexts[1]
+
+        # 4. Finish battle and verify automatic post-battle review fires & appears in /api/status
+        engine.run_loop(max_steps=40, wait_when_idle=False)
+        assert len(reviews_seen) == 1
+        assert "评分：A" in reviews_seen[0].summary_text
+
+        with urllib.request.urlopen(f"{base_url}api/status") as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+            assert status["last_review"] is not None
+            assert "评分：A" in status["last_review"]["summary_text"]
+    finally:
+        server.shutdown()

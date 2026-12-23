@@ -39,6 +39,8 @@ engine:
   # Optional hard session caps to prevent runaway API spend (set null to disable)
   max_session_tokens: null
   max_session_cost_usd: 1.0
+  # Optional: generate a short AI tactical debrief after each battle finishes
+  enable_post_battle_review: false
 
 knowledge:
   # Automatically inject adapter codex.json notes (skills, items, bosses, statuses) into BattleState
@@ -52,3 +54,5 @@ knowledge:
 runtime:
   hotkey: "f8"
   default_adapter: "mock_rpg"
+  enable_console: false
+  console_port: 8780

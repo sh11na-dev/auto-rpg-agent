@@ -45,11 +45,14 @@ class EngineConfig(BaseModel):
     max_stalled_steps: int = Field(default=3, ge=1, le=20)
     max_session_tokens: Optional[int] = Field(default=None, ge=100)
     max_session_cost_usd: Optional[float] = Field(default=1.0, gt=0.0)
+    enable_post_battle_review: bool = False
 
 
 class RuntimeConfig(BaseModel):
     hotkey: str = "f8"
     default_adapter: str = "mock_rpg"
+    enable_console: bool = False
+    console_port: int = Field(default=8780, ge=1, le=65535)
 
 
 class KnowledgeConfig(BaseModel):

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
-from typing import Callable, Deque, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from adapters.base import BaseAdapter
 from core.config import EngineConfig, KnowledgeConfig
@@ -34,8 +35,22 @@ class StepResult:
     error: Optional[str] = None
 
 
+@dataclass
+class BattleReview:
+    """Post-battle tactical evaluation produced optionally after a battle finishes."""
+
+    battle_id: str
+    turns: int
+    steps: int
+    outcome: str
+    summary_text: str
+    model: Optional[str] = None
+    usage: Optional[TokenUsage] = None
+    cost_usd: float = 0.0
+
+
 class BattleEngine:
-    """Orchestrates polling, state diffing, knowledge enrichment, turn-plan batching, guardrails, and execution."""
+    """Orchestrates polling, state diffing, knowledge enrichment, turn-plan batching, guardrails, directives, and execution."""
 
     def __init__(
         self,
@@ -47,6 +62,7 @@ class BattleEngine:
         knowledge_config: Optional[KnowledgeConfig] = None,
         usage_tracker: Optional[UsageTracker] = None,
         on_step: Optional[Callable[[BattleState, StepResult], None]] = None,
+        on_review: Optional[Callable[[BattleReview], None]] = None,
     ) -> None:
         self.adapter = adapter
         self.router = router
@@ -59,8 +75,11 @@ class BattleEngine:
         )
         self.usage_tracker = usage_tracker or UsageTracker()
         self.on_step = on_step
+        self.on_review = on_review
 
+        self._lock = threading.RLock()
         self._prev_state: Optional[BattleState] = None
+        self._last_enriched_state: Optional[BattleState] = None
         self._event_history: List[str] = []
         self._planned_queue: Deque[ActionCommand] = deque()
         self._planned_turn_key: Optional[Tuple[str, int]] = None
@@ -69,31 +88,92 @@ class BattleEngine:
         self._stall_count: int = 0
         self.halt_reason: Optional[str] = None
         self._paused: bool = False
+        self._single_step_budget: int = 0
         self._stop_requested: bool = False
+
+        # Player interactive tactical directives
+        self._persistent_directive: str = ""
+        self._one_turn_directives: Deque[str] = deque()
+
+        # Per-battle transcript & post-battle reviews
+        self._current_battle_id: Optional[str] = None
+        self._battle_steps: List[Dict[str, Any]] = []
+        self._recent_step_feed: Deque[Dict[str, Any]] = deque(maxlen=40)
+        self.reviews: List[BattleReview] = []
+        self.last_review: Optional[BattleReview] = None
 
     @property
     def is_paused(self) -> bool:
-        return self._paused
+        with self._lock:
+            return self._paused
 
     def set_paused(self, paused: bool) -> None:
-        self._paused = paused
+        with self._lock:
+            self._paused = paused
+            if paused:
+                self._planned_queue.clear()
 
     def toggle_pause(self) -> bool:
-        self._paused = not self._paused
-        return self._paused
+        with self._lock:
+            self._paused = not self._paused
+            if self._paused:
+                self._planned_queue.clear()
+            return self._paused
+
+    def request_single_step(self) -> None:
+        """Allow exactly one AI decision step while paused (useful during live debugging)."""
+        with self._lock:
+            self._single_step_budget += 1
+
+    def set_persistent_directive(self, directive: str) -> None:
+        """Set or clear a standing tactical instruction applied to all subsequent turns."""
+        with self._lock:
+            self._persistent_directive = directive.strip()
+            self._planned_queue.clear()
+            self._planned_turn_key = None
+
+    def enqueue_one_turn_directive(self, directive: str) -> None:
+        """Queue a one-shot player instruction for the next AI decision only."""
+        clean = directive.strip()
+        if not clean:
+            return
+        with self._lock:
+            self._one_turn_directives.append(clean)
+            self._planned_queue.clear()
+            self._planned_turn_key = None
+
+    def clear_directives(self) -> None:
+        with self._lock:
+            self._persistent_directive = ""
+            self._one_turn_directives.clear()
+
+    def get_directives(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "persistent": self._persistent_directive,
+                "one_turn_queue": list(self._one_turn_directives),
+            }
+
+    def set_post_battle_review_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.config.enable_post_battle_review = bool(enabled)
 
     def stop(self) -> None:
         self._stop_requested = True
 
     def reset_history(self) -> None:
-        self._prev_state = None
-        self._event_history.clear()
-        self._planned_queue.clear()
-        self._planned_turn_key = None
-        self._planned_route = None
-        self._last_fingerprint = None
-        self._stall_count = 0
-        self.halt_reason = None
+        with self._lock:
+            self._prev_state = None
+            self._last_enriched_state = None
+            self._event_history.clear()
+            self._planned_queue.clear()
+            self._planned_turn_key = None
+            self._planned_route = None
+            self._last_fingerprint = None
+            self._stall_count = 0
+            self.halt_reason = None
+            self._current_battle_id = None
+            self._battle_steps.clear()
 
     @staticmethod
     def _extract_new_events(prev_events: List[str], curr_events: List[str]) -> List[str]:
@@ -327,8 +407,137 @@ class BattleEngine:
             target_id=target_id,
         )
 
+    def _inject_directives(self, state: BattleState) -> Tuple[BattleState, Optional[str]]:
+        """Attach active persistent & one-turn player instructions to BattleState.extra_context."""
+        with self._lock:
+            persistent = self._persistent_directive
+            one_turn = self._one_turn_directives.popleft() if self._one_turn_directives else None
+
+        if not persistent and not one_turn:
+            return state, None
+
+        notes: List[str] = []
+        if persistent:
+            notes.append(f"[玩家常驻战术指令(最高优先级)] {persistent}")
+        if one_turn:
+            notes.append(f"[玩家本回合临时指令(最高优先级)] {one_turn}")
+
+        prefix = "\n".join(notes)
+        merged_extra = f"{prefix}\n{state.extra_context}".strip() if state.extra_context else prefix
+        return state.model_copy(update={"extra_context": merged_extra}), one_turn
+
+    def _format_battle_transcript(self, outcome: str) -> Tuple[str, int, int, str]:
+        with self._lock:
+            battle_id = self._current_battle_id or "unknown_battle"
+            steps = list(self._battle_steps)
+            last_state = self._last_enriched_state
+
+        max_turn = max((s["turn"] for s in steps), default=0)
+        lines = [
+            f"战斗编号: {battle_id} | 战果: {outcome} | 总回合: {max_turn} | 总动作步数: {len(steps)}",
+        ]
+        if last_state is not None:
+            allies_str = ", ".join(f"{a.name}({a.hp}/{a.max_hp})" for a in last_state.allies)
+            enemies_str = ", ".join(f"{e.name}({e.hp}/{e.max_hp})" for e in last_state.enemies)
+            lines.append(f"终局快照 - 我方: {allies_str} | 敌方: {enemies_str}")
+        lines.append("逐回合关键操作:")
+        for s in steps[-24:]:
+            target_part = f" -> {s['target_id']}" if s.get("target_id") else ""
+            lines.append(
+                f"- T{s['turn']} [{s['route']}] {s['action_name']}{target_part} | {s['reasoning'][:90]}"
+            )
+        return "\n".join(lines), max_turn, len(steps), battle_id
+
+    def generate_battle_review(self, outcome: str = "finished") -> Optional[BattleReview]:
+        """Generate a post-battle tactical review (LLM when configured, else offline structured summary)."""
+        transcript, max_turn, total_steps, battle_id = self._format_battle_transcript(outcome)
+        if total_steps == 0:
+            return None
+
+        review_text = ""
+        model_used: Optional[str] = None
+        usage: Optional[TokenUsage] = None
+        cost_usd = 0.0
+
+        review_fn = getattr(self.llm_client, "review_battle", None)
+        is_configured_fn = getattr(self.llm_client, "is_configured", None)
+        llm_ready = callable(review_fn) and (not callable(is_configured_fn) or is_configured_fn())
+
+        if llm_ready:
+            model_used = self.router.fast_model or self.router.smart_model
+            try:
+                review_text, usage = review_fn(
+                    battle_summary=transcript,
+                    model=model_used,
+                    game_rules=self.adapter.get_game_rules(),
+                )
+                if usage is not None:
+                    cost_usd = self.usage_tracker.record(model_used, usage)
+            except Exception as err:
+                review_text = f"（战后复盘模型调用失败：{err}）\n{transcript}"
+        else:
+            review_text = (
+                f"【离线复盘】战斗 {battle_id} 结束（{outcome}），共 {max_turn} 回合 / {total_steps} 步动作。"
+                "配置 LLM API Key 后可自动生成战术评价与优化建议。"
+            )
+
+        review = BattleReview(
+            battle_id=battle_id,
+            turns=max_turn,
+            steps=total_steps,
+            outcome=outcome,
+            summary_text=review_text,
+            model=model_used,
+            usage=usage,
+            cost_usd=cost_usd,
+        )
+        with self._lock:
+            self.last_review = review
+            self.reviews.append(review)
+            self._battle_steps.clear()
+
+        if self.on_review is not None:
+            self.on_review(review)
+        return review
+
+    def get_live_snapshot(self) -> Dict[str, Any]:
+        """Return a thread-safe JSON-serializable snapshot for the interactive control console."""
+        with self._lock:
+            state_dict = (
+                self._last_enriched_state.model_dump(exclude={"screenshot_b64"})
+                if self._last_enriched_state is not None
+                else None
+            )
+            review_dict = (
+                {
+                    "battle_id": self.last_review.battle_id,
+                    "turns": self.last_review.turns,
+                    "steps": self.last_review.steps,
+                    "outcome": self.last_review.outcome,
+                    "summary_text": self.last_review.summary_text,
+                    "model": self.last_review.model,
+                    "cost_usd": round(self.last_review.cost_usd, 6),
+                }
+                if self.last_review is not None
+                else None
+            )
+            return {
+                "adapter": self.adapter.name,
+                "paused": self._paused,
+                "halt_reason": self.halt_reason,
+                "enable_post_battle_review": self.config.enable_post_battle_review,
+                "directives": {
+                    "persistent": self._persistent_directive,
+                    "one_turn_queue": list(self._one_turn_directives),
+                },
+                "state": state_dict,
+                "recent_steps": list(self._recent_step_feed),
+                "last_review": review_dict,
+                "usage_summary": self.usage_tracker.format_summary(),
+            }
+
     def step(self) -> Optional[StepResult]:
-        """Run one Observe -> Guardrails -> Diff/Enrich -> Plan/Think -> Validate -> Act cycle."""
+        """Run one Observe -> Guardrails -> Diff/Enrich -> Directives -> Plan/Think -> Validate -> Act cycle."""
         if not self.adapter.is_in_battle():
             self._planned_queue.clear()
             self._planned_turn_key = None
@@ -347,6 +556,17 @@ class BattleEngine:
         enriched_state = self._merge_events(raw_state)
         if self.knowledge_provider is not None:
             enriched_state = self.knowledge_provider.enrich_state(enriched_state)
+
+        enriched_state, consumed_one_turn = self._inject_directives(enriched_state)
+        if consumed_one_turn:
+            self._planned_queue.clear()
+            self._planned_turn_key = None
+
+        with self._lock:
+            if self._current_battle_id != enriched_state.battle_id:
+                self._current_battle_id = enriched_state.battle_id
+                self._battle_steps.clear()
+            self._last_enriched_state = enriched_state
 
         # 2. Reuse a still-valid queued Turn Plan step with 0 LLM calls
         queued_cmd = self._pop_valid_planned_command(enriched_state)
@@ -410,6 +630,24 @@ class BattleEngine:
             error=error,
         )
 
+        step_record = {
+            "battle_id": enriched_state.battle_id,
+            "turn": enriched_state.turn,
+            "route": route_decision.route,
+            "model": route_decision.model,
+            "action_id": cmd.action_id,
+            "action_name": action_label,
+            "target_id": cmd.target_id,
+            "reasoning": cmd.reasoning,
+            "retries_used": retries_used,
+            "used_fallback": used_fallback,
+            "from_plan_queue": from_plan_queue,
+            "cost_usd": round(cost_usd, 6),
+        }
+        with self._lock:
+            self._battle_steps.append(step_record)
+            self._recent_step_feed.append(step_record)
+
         if self.on_step is not None:
             self.on_step(enriched_state, result)
 
@@ -425,18 +663,32 @@ class BattleEngine:
         results: List[StepResult] = []
         self._stop_requested = False
         self.halt_reason = None
+        active_battle_had_steps = False
 
         while not self._stop_requested:
             if max_steps is not None and len(results) >= max_steps:
                 break
 
-            if self._paused:
+            allow_step = True
+            with self._lock:
+                if self._paused:
+                    if self._single_step_budget > 0:
+                        self._single_step_budget -= 1
+                        allow_step = True
+                    else:
+                        allow_step = False
+
+            if not allow_step:
                 if not wait_when_idle:
                     break
                 sleep_fn(self.config.poll_interval_seconds)
                 continue
 
             if not self.adapter.is_in_battle():
+                if active_battle_had_steps and self.config.enable_post_battle_review:
+                    outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
+                    self.generate_battle_review(outcome=outcome)
+                active_battle_had_steps = False
                 if not wait_when_idle:
                     break
                 sleep_fn(self.config.poll_interval_seconds)
@@ -444,8 +696,13 @@ class BattleEngine:
 
             result = self.step()
             if result is not None:
+                active_battle_had_steps = True
                 results.append(result)
                 if self.config.action_delay_seconds > 0:
                     sleep_fn(self.config.action_delay_seconds)
+
+        if active_battle_had_steps and not self.adapter.is_in_battle() and self.config.enable_post_battle_review:
+            outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
+            self.generate_battle_review(outcome=outcome)
 
         return results

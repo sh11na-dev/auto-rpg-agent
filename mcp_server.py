@@ -126,6 +126,48 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         return svc.execute_turn_plan(steps=steps, reasoning=reasoning, compact=compact)
 
     @server.tool(
+        name="observe_world",
+        description=(
+            "Observe the current live game phase across battle, pre-battle briefing (battle_info), "
+            "treasure card selection (card_select), quest map routes (quest_map / quest_map_fork), "
+            "and battle result (overkill/treasure feedback)."
+        ),
+    )
+    def observe_world(
+        compact: bool = True,
+        wait_seconds: float = 0.0,
+    ) -> Dict[str, Any]:
+        return svc.observe_world(compact=compact, wait_seconds=wait_seconds)
+
+    @server.tool(
+        name="advance_world",
+        description=(
+            "Execute a non-battle dungeon action: 'start_battle' (with optional party_ops), "
+            "'advance_map' (with branch_type for single-path or user-chosen fork), "
+            "'pick_card' (with pick_index), 'apply_party_ops' ([[1, bonus_idx, '1'|'0'], [2, slot_idx, card_id]]), "
+            "or 'set_auto_result'."
+        ),
+    )
+    def advance_world(
+        action: str,
+        seq: int = 0,
+        branch_type: int = 0,
+        pick_index: int = 0,
+        party_ops: Optional[List[List[Any]]] = None,
+        auto_result: Optional[bool] = None,
+        wait_seconds: float = 4.0,
+    ) -> Dict[str, Any]:
+        return svc.advance_world(
+            action=action,
+            seq=seq,
+            branch_type=branch_type,
+            pick_index=pick_index,
+            party_ops=party_ops,
+            auto_result=auto_result,
+            wait_seconds=wait_seconds,
+        )
+
+    @server.tool(
         name="get_session_summary",
         description=(
             "Return a concise battle settlement summary (outcome, turns, steps executed, remaining HP) "

@@ -125,6 +125,7 @@ class BattleEngine:
         self.last_party_advice: Optional[Dict[str, Any]] = None
         self._last_party_fingerprint: Optional[str] = None
         self._last_party_handled_seq: Optional[int] = None
+        self._last_binfo_seq: Optional[int] = None
 
     @property
     def is_paused(self) -> bool:
@@ -149,6 +150,7 @@ class BattleEngine:
                 self.last_map_alert is None or self.last_map_alert.get("kind") != "fork"
             ):
                 self._last_handled_map_seq = None
+                self._last_binfo_seq = None
 
     def set_paused(self, paused: bool) -> None:
         was_paused = False
@@ -592,6 +594,35 @@ class BattleEngine:
                 "auto_advanced": True,
             }
         return None
+
+    def poll_battle_info(self) -> Optional[Dict[str, Any]]:
+        """Handle SceneBattleInformation pre-battle screen: click Battle Start when auto-map is enabled."""
+        read_bi_fn = getattr(self.adapter, "read_battle_info", None)
+        if not callable(read_bi_fn):
+            return None
+        bi_snap = read_bi_fn()
+        if not bi_snap:
+            return None
+
+        seq = int(bi_snap.get("seq", 0))
+        with self._lock:
+            if seq == self._last_binfo_seq:
+                return None
+            auto_map = bool(self.config.enable_auto_map_advance) and (not self._paused)
+            if not auto_map:
+                return None
+            self._last_binfo_seq = seq
+
+        exec_start_fn = getattr(self.adapter, "execute_battle_start", None)
+        if not callable(exec_start_fn):
+            return None
+        ok = bool(exec_start_fn(seq, start_battle=True, ops=None))
+        return {
+            "seq": seq,
+            "enemy_name": bi_snap.get("enemy_name", ""),
+            "is_boss": bool(bi_snap.get("is_boss")),
+            "started": ok,
+        }
 
     def poll_card_selection(self) -> Optional[Dict[str, Any]]:
         """Poll optional post-battle card selection; always advises, auto-picks ONLY when enabled."""
@@ -1438,6 +1469,7 @@ class BattleEngine:
                         active_battle_had_steps = False
                     if wait_when_idle:
                         self.poll_card_selection()
+                        self.poll_battle_info()
                         party_adv = self.poll_party_and_bonus()
                         # If we just sent party/bonus ops, wait 1 poll tick before advancing map node
                         if not (party_adv and party_adv.get("applied")):

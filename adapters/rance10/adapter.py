@@ -863,6 +863,52 @@ def parse_r10_party_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_r10_battle_info_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/binfo_state.r10` emitted by SceneBattleInformation."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] == "BINFO_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "awaiting_start": False}
+    if first[0] != "BINFO_HEADER" or len(first) < 12:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    wp = _i(first[8])
+    show_wp = _i(first[9]) != 0
+    enemy_acts: List[str] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "ENEMY_ACT" and len(parts) >= 5:
+            sname = _strip_r10_tags(parts[3])
+            sdesc = _strip_r10_tags(parts[4])
+            if sname:
+                enemy_acts.append(f"{sname}({sdesc[:40]})" if sdesc else sname)
+
+    return {
+        "seq": _i(first[1]),
+        "awaiting_start": True,
+        "enemy_name": _strip_r10_tags(first[2]) or "敌方单位",
+        "is_boss": _i(first[3]) != 0,
+        "grade": _i(first[4]),
+        "hp": _i(first[5]),
+        "max_hp": max(1, _i(first[6], 1)),
+        "enemy_type": _strip_r10_tags(first[7]),
+        "weak_point_id": wp if (wp > 0 and show_wp) else 0,
+        "weak_point": _ELEMENT_NAMES.get(wp, "") if (wp > 0 and show_wp) else "",
+        "party_hp": _i(first[10]),
+        "party_max_hp": max(1, _i(first[11], 1)),
+        "enemy_actions": enemy_acts,
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -891,6 +937,8 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_map_command_path = self.bridge_dir / "map_command.r10"
         self.r10_party_state_path = self.bridge_dir / "party_state.r10"
         self.r10_party_command_path = self.bridge_dir / "party_command.r10"
+        self.r10_binfo_state_path = self.bridge_dir / "binfo_state.r10"
+        self.r10_binfo_command_path = self.bridge_dir / "binfo_command.r10"
         self._last_result_key: Optional[tuple[int, float]] = None
         self._stale_result_cutoff: float = 0.0
         self._active_mode: str = "json"
@@ -958,6 +1006,42 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         # Card IDs in Chinese Rance 10 may contain GBK characters
         tmp_path.write_bytes(payload.encode("gbk", errors="replace"))
         os.replace(tmp_path, self.r10_party_command_path)
+        return True
+
+    def read_battle_info(self) -> Optional[Dict[str, Any]]:
+        """Read active SceneBattleInformation pre-battle briefing if waiting for Battle Start."""
+        if not self._attached or not self.r10_binfo_state_path.exists():
+            return None
+        try:
+            raw = self.r10_binfo_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_battle_info_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("awaiting_start"):
+            return None
+        return parsed
+
+    def execute_battle_start(
+        self,
+        seq: int,
+        start_battle: bool = True,
+        ops: Optional[List[tuple[int, int, str]]] = None,
+    ) -> bool:
+        """Apply optional pre-battle party/bonus ops and/or click Battle Start on SceneBattleInformation."""
+        if not self._attached:
+            return False
+        op_list = list(ops or [])
+        lines = [str(int(seq)), "1" if start_battle else "0", str(len(op_list))]
+        for kind, idx_arg, val_str in op_list:
+            lines.append(str(int(kind)))
+            lines.append(str(int(idx_arg)))
+            lines.append(str(val_str).replace("\n", "").replace("\r", ""))
+        payload = "\n".join(lines) + "\n"
+        tmp_path = self.r10_binfo_command_path.with_suffix(".tmp")
+        tmp_path.write_bytes(payload.encode("gbk", errors="replace"))
+        os.replace(tmp_path, self.r10_binfo_command_path)
         return True
 
     def read_battle_result(self) -> Optional[Dict[str, Any]]:

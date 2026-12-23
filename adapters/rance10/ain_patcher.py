@@ -77,7 +77,7 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnMapFrameV2"
+PATCH_MARKER_FUNC = "AutoRPG_OnBInfoFrame"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
@@ -85,6 +85,7 @@ LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_OnResultFrame",
     "AutoRPG_DumpResult",
     "AutoRPG_OnMapFrame",
+    "AutoRPG_OnMapFrameV2",
 )
 
 
@@ -323,6 +324,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_PSK = s_idx("PSK\t")
     S_BENCH = s_idx("BENCH\t")
     S_BSK = s_idx("BSK\t")
+    S_BINFO_TMP = s_idx("binfo_state.tmp")
+    S_BINFO_FILE = s_idx("binfo_state.r10")
+    S_BINFO_CMD = s_idx("binfo_command.r10")
+    S_BINFO_HDR = s_idx("BINFO_HEADER\t")
+    S_BINFO_IDLE = s_idx("BINFO_IDLE\t")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -343,8 +349,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_MAP_WAIT = orig_glob_count + 14
     G_MAP_SEQ = orig_glob_count + 15
     G_MAP_TICK = orig_glob_count + 16
+    G_BINFO = orig_glob_count + 17
+    G_BINFO_WAIT = orig_glob_count + 18
+    G_BINFO_SEQ = orig_glob_count + 19
+    G_BINFO_TICK = orig_glob_count + 20
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
+    ST_SCENE_BINFO = sym.st("SceneBattleInformation")
     ST_SCENE_RESULT = sym.st("SceneBattleResult")
     ST_SCENE_GETCARD = sym.st("SceneGetCard")
     ST_SCENE_QUESTMAP = sym.st("SceneQuestMap")
@@ -399,6 +410,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_map_waiting", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_map_seq", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_map_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_binfo", AinType(AIN_REF_STRUCT, ST_SCENE_BINFO, 0), -1, enc),
+            _pack_global_var("g_autorpg_binfo_waiting", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_binfo_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_binfo_tick", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -513,6 +528,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SBR_CTOR = sym.fn("SceneBattleResult@0", nr_args=1)
     FN_SBR_INIT2 = sym.fn("SceneBattleResult@2", nr_args=0)
     FN_SBR_ONCLICK = sym.fn("SceneBattleResult@OnClick", nr_args=0)
+    FN_SBI_RUN = sym.fn("SceneBattleInformation@Run", nr_args=0)
+    FN_BIV_FADEIN = sym.fn("BattleInfoView@FadeIn", nr_args=0)
+    FN_BIV_ONCLICK_START_ADD = sym.fn("BattleInfoView@OnClickStartEvent::add", nr_args=1)
     FN_BR_TREASURE = sym.fn("BattleResult@GetTotalPerTreasure", nr_args=0)
     FN_BR_EXP = sym.fn("BattleResult@GetTotalExp", nr_args=0)
     FN_PCP_TREASURE_MISS = sym.fn("PlayerCommonParam@TreasureNotGetCount::get", nr_args=0)
@@ -622,6 +640,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SBR_STACK = sym.member("SceneBattleResult", "m_sceneStack")
     M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
     M_SBR_IS_TREASURE = sym.member("SceneBattleResult", "m_isGetTreasure")
+    M_SBI_IS_FINISH = sym.member("SceneBattleInformation", "m_isFinish")
     M_SQM_STACK = sym.member("SceneQuestMap", "m_sceneStack")
     M_SQM_MAP = sym.member("SceneQuestMap", "m_map")
     M_SQM_SELS = sym.member("SceneQuestMap", "m_selections")
@@ -663,6 +682,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_MAP_READY = orig_fn_count + 20
     FN_ON_MAP_BUSY = orig_fn_count + 21
     FN_ON_MAP_FRAME = orig_fn_count + 22
+    FN_WRITE_BINFO_IDLE = orig_fn_count + 23
+    FN_DUMP_BINFO = orig_fn_count + 24
+    FN_ON_BINFO_READY = orig_fn_count + 25
+    FN_ON_BINFO_FRAME = orig_fn_count + 26
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -1992,6 +2015,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_CARD_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_RES_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_MAP_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_BINFO_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -3471,7 +3495,398 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_MAP_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_map_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, mframe_locals, enc)
+        _pack_func_entry(addr_map_frame, "AutoRPG_OnMapFrameV2", AinType(AIN_VOID, -1, 0), 0, mframe_locals, enc)
+    )
+
+    # Locate SceneBattleInformation@Run's OnClickStart lambda dynamically via `BattleInfoView@OnClickStartEvent::add`
+    sbi_run_addr = ain.functions[FN_SBI_RUN].address
+    FN_SBI_START_LAMBDA = -1
+    pat_add_start = struct.pack("<Hi", OP_PUSH, FN_BIV_ONCLICK_START_ADD)
+    for off in range(sbi_run_addr, min(sbi_run_addr + 400, orig_code_len - 16)):
+        if bytes(orig_code[off : off + 6]) == pat_add_start:
+            # Expect: PUSHSTRUCTPAGE (2B) + PUSH <lambda_fn_idx> (6B)
+            if struct.unpack_from("<H", orig_code, off + 6)[0] == OP_PUSHSTRUCTPAGE and struct.unpack_from("<H", orig_code, off + 8)[0] == OP_PUSH:
+                FN_SBI_START_LAMBDA = struct.unpack_from("<i", orig_code, off + 10)[0]
+                break
+    if FN_SBI_START_LAMBDA == -1:
+        raise ValueError("Could not locate SceneBattleInformation OnClickStart lambda")
+
+    # =========================================================================
+    # FN 23: AutoRPG_WriteBInfoIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_BINFO_IDLE)
+    addr_bi_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_BINFO_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "biidle_done")
+    tf_write_s(S_BINFO_IDLE)
+    tf_write_int(lambda: load_g(G_BINFO_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_BINFO_FILE)
+    push_dir_plus(S_BINFO_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("biidle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_BINFO_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_bi_idle, "AutoRPG_WriteBInfoIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 24: AutoRPG_DumpBInfo() -> void
+    #   Dumps pre-battle enemy briefing (exact enemy/Boss, HP, race, weak point,
+    #   upcoming skills) into `.autorpg_bridge/binfo_state.r10`.
+    # =========================================================================
+    bi_locals = [
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                 # 0
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                 # 1
+        _VarSpec("r_eac", AinType(AIN_REF_STRUCT, ST_ENEMY_ACT_COL, 0)),        # 2
+        _VarSpec("r_ea", AinType(AIN_REF_STRUCT, ST_ENEMY_ACT, 0)),             # 3
+        _VarSpec("r_esac", AinType(AIN_REF_STRUCT, ST_ENEMY_SK_COL, 0)),        # 4
+        _VarSpec("r_esa", AinType(AIN_REF_STRUCT, ST_ENEMY_SK, 0)),             # 5
+        _VarSpec("r_sk", AinType(AIN_REF_STRUCT, ST_PLAYER_SKILL, 0)),          # 6
+    ]
+    BI_I, BI_N, BI_EAC, BI_EA, BI_ESAC, BI_ESA, BI_SK = 0, 1, 2, 3, 4, 5, 6
+
+    cb.emit(OP_FUNC, FN_DUMP_BINFO)
+    addr_dump_bi = cb.pc
+    load_g(G_BINFO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bidump_exit")
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_BINFO_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "bidump_exit")
+
+    # BINFO_HEADER\t<seq>\t<enemy_name>\t<is_boss>\t<grade>\t<hp>\t<hpmax>\t<enemy_type>\t<wp_id>\t<show_wp>\t<party_hp>\t<party_max_hp>\n
+    tf_write_s(S_BINFO_HDR)
+    tf_write_int(lambda: load_g(G_BINFO_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_IS_BOSS))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_GRADE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_HPMAX))
+    tf_write_s(S_TAB)
+    tf_write_clean(
+        lambda: (
+            emit_method0_on_g(G_ENEMY, FN_ENEMY_TYPE),
+            cb.emit(OP_CALLFUNC, FN_GET_ENEMY_TYPE_STR),
+        )
+    )
+    tf_write_s(S_TAB)
+    store_owned_ref_l(BI_EAC, lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_ACTIONS))
+    store_owned_ref_l(BI_EA, lambda: emit_method0_on_l(BI_EAC, FN_EA_CURRENT))
+    load_l(BI_EA)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bi_null_wp")
+    tf_write_int(lambda: emit_member_on_l(BI_EA, M_EA_WEAK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_member_on_l(BI_EA, M_EA_SHOW_WEAK))
+    cb.emit_jump(OP_JUMP, "bi_wp_done")
+    cb.label("bi_null_wp")
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    cb.label("bi_wp_done")
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY, FN_PARTY_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY, FN_PARTY_TOTAL_HP))
+    tf_write_s(S_NL)
+
+    # Upcoming enemy intents
+    load_l(BI_EA)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bi_eact_done")
+    store_owned_ref_l(BI_ESAC, lambda: emit_method0_on_l(BI_EA, FN_EA_SKILL_ACTS))
+    set_l_int(BI_N, lambda: emit_method0_on_l(BI_ESAC, FN_ESA_COUNT))
+    set_l_int(BI_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("bi_eact_loop")
+    load_l(BI_I)
+    load_l(BI_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "bi_eact_end")
+    store_owned_ref_l(
+        BI_ESA,
+        lambda: (load_l(BI_ESAC), cb.emit(OP_PUSH, FN_ESA_GET), load_l(BI_I), cb.emit(OP_CALLMETHOD, 1)),
+    )
+    load_l(BI_ESA)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bi_eact_next")
+    store_owned_ref_l(BI_SK, lambda: emit_method0_on_l(BI_ESA, FN_ESA_SKILL))
+    load_l(BI_SK)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bi_eact_next")
+    tf_write_s(S_ENEMY_ACT)
+    tf_write_int(lambda: emit_method0_on_l(BI_ESA, FN_ESA_AVAIL))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(BI_SK, FN_SKILL_ID))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(BI_SK, FN_SKILL_NAME))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(BI_SK, FN_SKILL_DESC))
+    tf_write_s(S_NL)
+    cb.label("bi_eact_next")
+    clear_ref_l(BI_SK)
+    clear_ref_l(BI_ESA)
+    set_l_int(BI_I, lambda: (load_l(BI_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "bi_eact_loop")
+    cb.label("bi_eact_end")
+    clear_ref_l(BI_ESAC)
+    cb.label("bi_eact_done")
+    clear_ref_l(BI_EA)
+    clear_ref_l(BI_EAC)
+
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_BINFO_FILE)
+    push_dir_plus(S_BINFO_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("bidump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_BINFO)
+    func_entries.append(
+        _pack_func_entry(addr_dump_bi, "AutoRPG_DumpBInfo", AinType(AIN_VOID, -1, 0), 0, bi_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 25: AutoRPG_OnBInfoReady() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_BINFO_READY)
+    addr_bi_ready = cb.pc
+    load_g(G_BINFO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "biready_done")
+    set_g_int(G_BINFO_SEQ, lambda: (load_g(G_BINFO_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_BINFO_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_DUMP_BINFO)
+    cb.emit(OP_CALLFUNC, FN_DUMP_PARTY)
+    set_g_int(G_BINFO_WAIT, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_BINFO_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("biready_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_BINFO_READY)
+    func_entries.append(
+        _pack_func_entry(addr_bi_ready, "AutoRPG_OnBInfoReady", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 26: AutoRPG_OnBInfoFrame() -> void
+    #   Polls binfo_command.r10 while SceneBattleInformation is waiting:
+    #     Line 0: seq
+    #     Line 1: start_battle (1 = click Battle Start after ops, 0 = only apply ops)
+    #     Line 2: n_ops (0..N, each op is 3 lines: kind, idx_arg, val_str)
+    # =========================================================================
+    bframe_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("c_start", AinType(AIN_INT, -1, 0)),                                   # 3
+        _VarSpec("n_ops", AinType(AIN_INT, -1, 0)),                                     # 4
+        _VarSpec("k", AinType(AIN_INT, -1, 0)),                                         # 5
+        _VarSpec("base", AinType(AIN_INT, -1, 0)),                                      # 6
+        _VarSpec("op_kind", AinType(AIN_INT, -1, 0)),                                   # 7
+        _VarSpec("op_i", AinType(AIN_INT, -1, 0)),                                      # 8
+        _VarSpec("op_v", AinType(AIN_INT, -1, 0)),                                      # 9
+        _VarSpec("op_s", AinType(AIN_STRING, -1, 0)),                                   # 10
+        _VarSpec("n_lines", AinType(AIN_INT, -1, 0)),                                   # 11
+    ]
+    BF_TEXT, BF_LINES, BF_SEQ, BF_START, BF_NOPS, BF_K, BF_BASE = 0, 1, 2, 3, 4, 5, 6
+    BF_KIND, BF_OPI, BF_OPV, BF_OPS, BF_NLINES = 7, 8, 9, 10, 11
+
+    cb.emit(OP_FUNC, FN_ON_BINFO_FRAME)
+    addr_bi_frame = cb.pc
+    load_g(G_BINFO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "bfr_ret")
+
+    # If SceneBattleInformation.m_isFinish == 1, release ref
+    load_g(G_BINFO)
+    cb.emit(OP_PUSH, M_SBI_IS_FINISH)
+    cb.emit(OP_REF)
+    cb.emit_jump(OP_IFNZ, "bfr_abort")
+
+    load_g(G_BINFO_WAIT)
+    cb.emit_jump(OP_IFZ, "bfr_ret")
+
+    # Wait ~18 frames (~0.3s) for FadeIn animation before polling
+    set_g_int(G_BINFO_TICK, lambda: (load_g(G_BINFO_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_BINFO_TICK)
+    cb.emit(OP_PUSH, 18)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "bfr_ret")
+    set_g_int(G_BINFO_TICK, lambda: cb.emit(OP_PUSH, 12))  # poll every 6 frames thereafter
+
+    push_dir_plus(S_BINFO_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "bfr_ret")
+
+    set_l_str(BF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_BINFO_CMD)
+    load_l(BF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_BINFO_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(BF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(BF_LINES)
+    load_l(BF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    set_l_int(BF_NLINES, lambda: (load_l(BF_LINES), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)))
+    load_l(BF_NLINES)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "bfr_ret")
+
+    set_l_int(
+        BF_SEQ,
+        lambda: (load_l(BF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(BF_SEQ)
+    load_g(G_BINFO_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "bfr_ret")
+
+    set_l_int(
+        BF_START,
+        lambda: (load_l(BF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        BF_NOPS,
+        lambda: (load_l(BF_LINES), cb.emit(OP_PUSH, 2), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+
+    set_l_int(BF_K, lambda: cb.emit(OP_PUSH, 0))
+    set_l_int(BF_BASE, lambda: cb.emit(OP_PUSH, 3))
+    cb.label("bfr_op_loop")
+    load_l(BF_K)
+    load_l(BF_NOPS)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "bfr_op_done")
+    load_l(BF_BASE)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_ADD)
+    load_l(BF_NLINES)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "bfr_op_done")
+
+    set_l_int(
+        BF_KIND,
+        lambda: (load_l(BF_LINES), load_l(BF_BASE), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        BF_OPI,
+        lambda: (
+            load_l(BF_LINES),
+            load_l(BF_BASE),
+            cb.emit(OP_PUSH, 1),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1),
+        ),
+    )
+    set_l_str(
+        BF_OPS,
+        lambda: (
+            load_l(BF_LINES),
+            load_l(BF_BASE),
+            cb.emit(OP_PUSH, 2),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_A_REF),
+        ),
+    )
+
+    load_l(BF_KIND)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "bfr_op_chk2")
+    set_l_int(
+        BF_OPV,
+        lambda: (load_l(BF_OPS), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_g(G_PARTY_BONUS)
+    cb.emit(OP_PUSH, FN_PB_SET_USE)
+    load_l(BF_OPV)
+    load_l(BF_OPI)
+    cb.emit(OP_CALLMETHOD, 2)
+    cb.emit_jump(OP_JUMP, "bfr_op_next")
+
+    cb.label("bfr_op_chk2")
+    load_l(BF_KIND)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "bfr_op_next")
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_SET_AUTO)
+    load_l(BF_OPI)
+    load_l(BF_OPS)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLMETHOD, 2)
+
+    cb.label("bfr_op_next")
+    set_l_int(BF_K, lambda: (load_l(BF_K), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    set_l_int(BF_BASE, lambda: (load_l(BF_BASE), cb.emit(OP_PUSH, 3), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "bfr_op_loop")
+
+    cb.label("bfr_op_done")
+    load_l(BF_NOPS)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFZ, "bfr_chk_start")
+    emit_method0_on_g(G_PARTY, FN_PARTY_RECALC)
+    cb.emit(OP_CALLFUNC, FN_DUMP_PARTY)
+
+    cb.label("bfr_chk_start")
+    load_l(BF_START)
+    cb.emit_jump(OP_IFZ, "bfr_ret")
+    set_g_int(G_BINFO_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_BINFO_IDLE)
+    # Trigger native SceneBattleInformation OnClickStart lambda!
+    load_g(G_BINFO)
+    cb.emit(OP_PUSH, FN_SBI_START_LAMBDA)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit(OP_RETURN)
+
+    cb.label("bfr_abort")
+    set_g_int(G_BINFO_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    clear_ref_g(G_BINFO)
+    cb.emit(OP_CALLFUNC, FN_WRITE_BINFO_IDLE)
+    cb.label("bfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_BINFO_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_bi_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, bframe_locals, enc)
     )
 
     # =========================================================================
@@ -3682,7 +4097,25 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_MAP_BUSY)
     cb.emit(OP_JUMP, sqm_click_patch + 6)
 
-    # Finalize appended code & apply all 11 exact 6-byte JUMP patches
+    # 12. SceneBattleInformation@Run (`PUSH FN_BIV_FADEIN; CALLMETHOD 0`)
+    expected_sbi_fade = (
+        struct.pack("<Hi", OP_PUSH, FN_BIV_FADEIN)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    sbi_patch_addr = -1
+    for off in range(sbi_run_addr, min(sbi_run_addr + 160, orig_code_len - 12)):
+        if bytes(orig_code[off : off + 12]) == expected_sbi_fade:
+            sbi_patch_addr = off + 6  # exact 6-byte CALLMETHOD 0
+            break
+    if sbi_patch_addr == -1:
+        raise ValueError("Could not locate SceneBattleInformation@Run FadeIn call")
+    tramp_sbi = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_BINFO, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    cb.emit(OP_CALLFUNC, FN_ON_BINFO_READY)
+    cb.emit(OP_JUMP, sbi_patch_addr + 6)
+
+    # Finalize appended code & apply all 12 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -3695,6 +4128,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, sqm0_patch_addr, OP_JUMP, tramp_sqm0)
     struct.pack_into("<Hi", orig_code, sqm_ready_patch, OP_JUMP, tramp_sqm_ready)
     struct.pack_into("<Hi", orig_code, sqm_click_patch, OP_JUMP, tramp_sqm_click)
+    struct.pack_into("<Hi", orig_code, sbi_patch_addr, OP_JUMP, tramp_sbi)
     new_code = bytes(orig_code) + appended_code
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
@@ -3712,7 +4146,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 17)
+        + struct.pack("<i", old_glob_cnt + 21)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -3749,13 +4183,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 17:
+    if len(verified.globals) != old_glob_cnt + 21:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 17,
+        "added_globals": 21,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {
@@ -3770,5 +4204,6 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "SceneQuestMap@0": hex(sqm0_patch_addr),
             "SceneQuestMap@CreateSelectionLambda": hex(sqm_ready_patch),
             "SceneQuestMap@OnClickSelection": hex(sqm_click_patch),
+            "SceneBattleInformation@Run": hex(sbi_patch_addr),
         },
     }

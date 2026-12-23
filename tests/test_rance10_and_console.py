@@ -749,3 +749,41 @@ def test_rance10_mid_battle_leader_swap_action_and_command(tmp_path: Path):
     assert adapter.execute(ActionCommand(reasoning="血线告急换上希露治疗", action_id=swap_acts[0].action_id)) is True
     cmd_lines = (bridge_dir / "command.r10").read_bytes().decode("gbk").splitlines()
     assert cmd_lines == ["20", "4", "0", "Lv35 希露"]
+
+
+def test_rance10_battle_info_prebattle_start_and_mcp_world_control(tmp_path: Path):
+    from core.mcp_service import BattleSessionService
+
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    bi_tsv = "\n".join(
+        [
+            "BINFO_HEADER\t3\t魔人凯布利斯\t1\t6\t60000\t60000\t魔人\t1\t1\t7500\t8000",
+            "ENEMY_ACT\t1\t901\t烈焰重斩\t全体高伤",
+            "END",
+        ]
+    )
+    (bridge_dir / "binfo_state.r10").write_bytes((bi_tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    svc = BattleSessionService()
+    svc.attach_existing_adapter(adapter)
+
+    world = svc.observe_world()
+    assert world["phase"] == "battle_info"
+    assert world["battle_info"]["enemy_name"] == "魔人凯布利斯"
+    assert world["battle_info"]["is_boss"] is True
+    assert world["battle_info"]["weak_point"] == "炎"
+
+    res = svc.advance_world(
+        action="start_battle",
+        seq=3,
+        party_ops=[[1, 5, "1"], [2, 1, "Lv35 希露"]],
+        auto_result=True,
+        wait_seconds=0.0,
+    )
+    assert res["ok"] is True
+    assert (bridge_dir / "auto_result.flag").exists()
+    bcmd = (bridge_dir / "binfo_command.r10").read_bytes().decode("gbk").splitlines()
+    assert bcmd == ["3", "1", "2", "1", "5", "1", "2", "1", "Lv35 希露"]

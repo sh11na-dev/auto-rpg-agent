@@ -107,6 +107,8 @@ def test_mcp_server_registers_and_invokes_all_six_tools():
         assert names == {
             "attach_game",
             "observe_battle",
+            "observe_world",
+            "advance_world",
             "execute_action",
             "execute_turn_plan",
             "get_session_summary",

@@ -231,10 +231,12 @@ class BattleSessionService:
                 adv_fn()
 
         if not self._adapter.is_in_battle():
+            world = self.observe_world(compact=compact)
             return {
                 "ok": True,
                 "in_battle": False,
                 "status": self._adapter_outcome_info(),
+                "world": world,
                 "summary": self.get_session_summary()["summary_text"],
             }
 
@@ -340,6 +342,129 @@ class BattleSessionService:
                 continue
             return
 
+    def observe_world(
+        self,
+        compact: bool = True,
+        wait_seconds: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Unified observation across battle, pre-battle info, card select, quest map, and battle result."""
+        if self._adapter is None:
+            return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
+
+        deadline = time.monotonic() + max(0.0, min(15.0, float(wait_seconds)))
+        while True:
+            if self._adapter.is_in_battle():
+                raw_state = self._adapter.read_state()
+                enriched = self._merge_and_enrich(raw_state)
+                return {
+                    "ok": True,
+                    "phase": "battle",
+                    "in_battle": True,
+                    "supports_turn_plan": self._adapter.supports_turn_plan(),
+                    "state": enriched.to_prompt_dict(compact=compact),
+                }
+
+            read_bi = getattr(self._adapter, "read_battle_info", None)
+            bi = read_bi() if callable(read_bi) else None
+            if bi:
+                read_party = getattr(self._adapter, "read_party_state", None)
+                return {
+                    "ok": True,
+                    "phase": "battle_info",
+                    "in_battle": False,
+                    "battle_info": bi,
+                    "party": read_party() if callable(read_party) else None,
+                }
+
+            read_card = getattr(self._adapter, "read_card_select", None)
+            cs = read_card() if callable(read_card) else None
+            if cs:
+                return {
+                    "ok": True,
+                    "phase": "card_select",
+                    "in_battle": False,
+                    "card_select": cs,
+                }
+
+            read_map = getattr(self._adapter, "read_map_state", None)
+            ms = read_map() if callable(read_map) else None
+            if ms:
+                read_party = getattr(self._adapter, "read_party_state", None)
+                selectable = ms.get("selectable") or []
+                return {
+                    "ok": True,
+                    "phase": "quest_map_fork" if len(selectable) >= 2 else "quest_map",
+                    "in_battle": False,
+                    "map": ms,
+                    "party": read_party() if callable(read_party) else None,
+                }
+
+            read_res = getattr(self._adapter, "read_battle_result", None)
+            br = read_res() if callable(read_res) else None
+            if br:
+                return {
+                    "ok": True,
+                    "phase": "battle_result",
+                    "in_battle": False,
+                    "battle_result": br,
+                }
+
+            if time.monotonic() >= deadline:
+                anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
+                return {
+                    "ok": True,
+                    "phase": "animating" if (callable(anim_fn) and anim_fn()) else "idle",
+                    "in_battle": False,
+                }
+            self._sleep_fn(0.2)
+
+    def advance_world(
+        self,
+        action: str,
+        seq: int = 0,
+        branch_type: int = 0,
+        pick_index: int = 0,
+        party_ops: Optional[List[List[Any]]] = None,
+        auto_result: Optional[bool] = None,
+        wait_seconds: float = 4.0,
+    ) -> Dict[str, Any]:
+        """Execute a non-battle dungeon/prep action (`start_battle`, `advance_map`, `pick_card`, `apply_party_ops`, `set_auto_result`)."""
+        if self._adapter is None:
+            return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
+
+        if auto_result is not None:
+            sync_fn = getattr(self._adapter, "set_auto_advance_result", None)
+            if callable(sync_fn):
+                sync_fn(bool(auto_result))
+
+        parsed_ops: List[tuple[int, int, str]] = []
+        for op in party_ops or []:
+            if isinstance(op, (list, tuple)) and len(op) >= 3:
+                parsed_ops.append((int(op[0]), int(op[1]), str(op[2])))
+
+        ok = False
+        if action == "start_battle":
+            fn = getattr(self._adapter, "execute_battle_start", None)
+            ok = bool(fn(seq, start_battle=True, ops=parsed_ops)) if callable(fn) else False
+        elif action == "apply_party_ops":
+            fn = getattr(self._adapter, "execute_party_ops", None)
+            ok = bool(fn(seq, parsed_ops)) if callable(fn) else False
+        elif action == "advance_map":
+            fn = getattr(self._adapter, "execute_map_selection", None)
+            ok = bool(fn(seq, branch_type)) if callable(fn) else False
+        elif action == "pick_card":
+            fn = getattr(self._adapter, "execute_card_pick", None)
+            ok = bool(fn(seq, pick_index)) if callable(fn) else False
+        elif action == "set_auto_result":
+            ok = True
+        else:
+            return {"ok": False, "error": f"Unknown world action '{action}'."}
+
+        if ok and wait_seconds > 0:
+            self._sleep_fn(0.35)
+        world = self.observe_world(compact=True, wait_seconds=wait_seconds if ok else 0.0)
+        return {"ok": ok, "action": action, "world": world}
+
     def execute_action(
         self,
         action_id: str,
@@ -350,6 +475,26 @@ class BattleSessionService:
         """Validate and execute one ActionCommand, immediately returning the updated battle state."""
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
+
+        # Allow seamless world actions via execute_action for clients with the original 6-tool schema
+        if action_id.startswith("world_"):
+            if action_id == "world_start_battle":
+                bi = getattr(self._adapter, "read_battle_info", lambda: None)()
+                if not bi:
+                    return {"ok": False, "error": "Not on SceneBattleInformation.", "world": self.observe_world(compact=compact)}
+                return self.advance_world("start_battle", seq=int(bi["seq"]), auto_result=True)
+            if action_id.startswith("world_advance_map:"):
+                ms = getattr(self._adapter, "read_map_state", lambda: None)()
+                if not ms:
+                    return {"ok": False, "error": "Not on SceneQuestMap.", "world": self.observe_world(compact=compact)}
+                bt = int(action_id.split(":", 1)[1])
+                return self.advance_world("advance_map", seq=int(ms["seq"]), branch_type=bt, auto_result=True)
+            if action_id.startswith("world_pick_card:"):
+                cs = getattr(self._adapter, "read_card_select", lambda: None)()
+                if not cs:
+                    return {"ok": False, "error": "Not on SceneGetCard.", "world": self.observe_world(compact=compact)}
+                pidx = int(action_id.split(":", 1)[1])
+                return self.advance_world("pick_card", seq=int(cs["seq"]), pick_index=pidx, auto_result=True)
 
         cmd = ActionCommand(
             reasoning=reasoning or "MCP agent action",

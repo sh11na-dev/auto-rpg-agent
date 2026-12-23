@@ -100,6 +100,12 @@ class BattleEngine:
         # Per-battle transcript & post-battle reviews
         self._current_battle_id: Optional[str] = None
         self._battle_steps: List[Dict[str, Any]] = []
+        self._battle_start_ally_hp: Optional[int] = None
+        self._battle_max_ally_hp: int = 1
+        self._battle_min_ally_hp: Optional[int] = None
+        self._battle_is_boss: bool = False
+        self._battle_max_enemy_grade: int = 0
+        self._battle_had_fallback: bool = False
         self._recent_step_feed: Deque[Dict[str, Any]] = deque(maxlen=40)
         self.reviews: List[BattleReview] = []
         self.last_review: Optional[BattleReview] = None
@@ -286,6 +292,12 @@ class BattleEngine:
             self.halt_reason = None
             self._current_battle_id = None
             self._battle_steps.clear()
+            self._battle_start_ally_hp = None
+            self._battle_max_ally_hp = 1
+            self._battle_min_ally_hp = None
+            self._battle_is_boss = False
+            self._battle_max_enemy_grade = 0
+            self._battle_had_fallback = False
 
     @staticmethod
     def _extract_new_events(prev_events: List[str], curr_events: List[str]) -> List[str]:
@@ -543,25 +555,75 @@ class BattleEngine:
             battle_id = self._current_battle_id or "unknown_battle"
             steps = list(self._battle_steps)
             last_state = self._last_enriched_state
+            start_hp = self._battle_start_ally_hp
+            max_hp = self._battle_max_ally_hp
+            min_hp = self._battle_min_ally_hp
+            is_boss = self._battle_is_boss
+            max_grade = self._battle_max_enemy_grade
 
         max_turn = max((s["turn"] for s in steps), default=0)
+        hp_loss_pct = 0.0
+        if start_hp is not None and min_hp is not None and max_hp > 0:
+            hp_loss_pct = max(0.0, (start_hp - min_hp) / max_hp * 100.0)
+        tier_tag = "Boss/魔人" if is_boss else (f"精英(阶位{max_grade})" if max_grade >= 2 else f"普通(阶位{max_grade})")
         lines = [
-            f"战斗编号: {battle_id} | 战果: {outcome} | 总回合: {max_turn} | 总动作步数: {len(steps)}",
+            f"战斗编号: {battle_id} | 难度: {tier_tag} | 战果: {outcome} | 总回合: {max_turn} | 总动作步数: {len(steps)} | 期间最大掉血: {hp_loss_pct:.1f}%",
         ]
         if last_state is not None:
             allies_str = ", ".join(f"{a.name}({a.hp}/{a.max_hp})" for a in last_state.allies)
             enemies_str = ", ".join(f"{e.name}({e.hp}/{e.max_hp})" for e in last_state.enemies)
             lines.append(f"终局快照 - 我方: {allies_str} | 敌方: {enemies_str}")
-        lines.append("逐回合关键操作:")
+        lines.append("逐回合关键操作（含当时真实可用动作，供复盘核对）:")
         for s in steps[-24:]:
             target_part = f" -> {s['target_id']}" if s.get("target_id") else ""
+            ap_part = f" AP={s['ap_before']}" if s.get("ap_before") is not None else ""
+            avail_part = f" | 当时仍可用动作: {s['usable_summary']}" if s.get("usable_summary") else ""
             lines.append(
-                f"- T{s['turn']} [{s['route']}] {s['action_name']}{target_part} | {s['reasoning'][:90]}"
+                f"- T{s['turn']}{ap_part} [{s['route']}] 执行={s['action_name']}{target_part}{avail_part} | 思考: {s['reasoning'][:90]}"
             )
         return "\n".join(lines), max_turn, len(steps), battle_id
 
-    def generate_battle_review(self, outcome: str = "finished") -> Optional[BattleReview]:
+    def _should_generate_review(self, outcome: str) -> bool:
+        """Check whether the finished battle meets the configured notability threshold."""
+        if not self.config.review_only_notable_battles:
+            return True
+        with self._lock:
+            steps = list(self._battle_steps)
+            is_boss = self._battle_is_boss
+            max_grade = self._battle_max_enemy_grade
+            had_fallback = self._battle_had_fallback
+            start_hp = self._battle_start_ally_hp
+            min_hp = self._battle_min_ally_hp
+            max_hp = self._battle_max_ally_hp
+
+        if not steps:
+            return False
+        if is_boss or max_grade >= 2 or had_fallback:
+            return True
+        if str(outcome).lower() in ("defeat", "lose", "lost", "halted"):
+            return True
+        max_turn = max((s["turn"] for s in steps), default=0)
+        if max_turn >= self.config.review_min_turns:
+            return True
+        if start_hp is not None and min_hp is not None and max_hp > 0:
+            loss_ratio = max(0.0, (start_hp - min_hp) / max_hp)
+            lowest_ratio = min_hp / max_hp
+            if loss_ratio >= self.config.review_min_hp_loss_ratio or lowest_ratio <= (1.0 - self.config.review_min_hp_loss_ratio):
+                return True
+        return False
+
+    def generate_battle_review(self, outcome: str = "finished", force: bool = False) -> Optional[BattleReview]:
         """Generate a post-battle tactical review (LLM when configured, else offline structured summary)."""
+        if not force and not self._should_generate_review(outcome):
+            with self._lock:
+                self._battle_steps.clear()
+                self._battle_start_ally_hp = None
+                self._battle_min_ally_hp = None
+                self._battle_is_boss = False
+                self._battle_max_enemy_grade = 0
+                self._battle_had_fallback = False
+            return None
+
         transcript, max_turn, total_steps, battle_id = self._format_battle_transcript(outcome)
         if total_steps == 0:
             return None
@@ -607,6 +669,11 @@ class BattleEngine:
             self.last_review = review
             self.reviews.append(review)
             self._battle_steps.clear()
+            self._battle_start_ally_hp = None
+            self._battle_min_ally_hp = None
+            self._battle_is_boss = False
+            self._battle_max_enemy_grade = 0
+            self._battle_had_fallback = False
 
         if self.on_review is not None:
             self.on_review(review)
@@ -680,7 +747,27 @@ class BattleEngine:
             if self._current_battle_id != enriched_state.battle_id:
                 self._current_battle_id = enriched_state.battle_id
                 self._battle_steps.clear()
+                self._battle_start_ally_hp = None
+                self._battle_max_ally_hp = 1
+                self._battle_min_ally_hp = None
+                self._battle_is_boss = False
+                self._battle_max_enemy_grade = 0
+                self._battle_had_fallback = False
             self._last_enriched_state = enriched_state
+            if enriched_state.is_boss_battle:
+                self._battle_is_boss = True
+            for e in enriched_state.enemies:
+                g = int(e.extra.get("grade", 0) or 0)
+                if g > self._battle_max_enemy_grade:
+                    self._battle_max_enemy_grade = g
+            if enriched_state.allies:
+                cur_hp = sum(max(0, a.hp) for a in enriched_state.allies)
+                tot_max_hp = max(1, sum(max(1, a.max_hp) for a in enriched_state.allies))
+                self._battle_max_ally_hp = max(self._battle_max_ally_hp, tot_max_hp)
+                if self._battle_start_ally_hp is None:
+                    self._battle_start_ally_hp = cur_hp
+                if self._battle_min_ally_hp is None or cur_hp < self._battle_min_ally_hp:
+                    self._battle_min_ally_hp = cur_hp
 
         # 2. Reuse a still-valid queued Turn Plan step with 0 LLM calls
         queued_cmd = self._pop_valid_planned_command(enriched_state)
@@ -744,6 +831,20 @@ class BattleEngine:
             error=error,
         )
 
+        usable_now = enriched_state.usable_actions()
+        usable_attacks = [a for a in usable_now if a.category in ("attack", "magic")]
+        usable_names = [
+            f"{a.name}({a.cost.get('AP', 0)}AP)" if "AP" in a.cost else a.name
+            for a in usable_now
+            if a.category != "end_turn"
+        ]
+        if not usable_attacks:
+            usable_summary = (
+                "无可用攻击技；仅剩: " + (", ".join(usable_names) if usable_names else "仅结束回合")
+            )
+        else:
+            usable_summary = ", ".join(usable_names[:8])
+
         step_record = {
             "battle_id": enriched_state.battle_id,
             "turn": enriched_state.turn,
@@ -753,12 +854,16 @@ class BattleEngine:
             "action_name": action_label,
             "target_id": cmd.target_id,
             "reasoning": cmd.reasoning,
+            "ap_before": enriched_state.resources.get("AP"),
+            "usable_summary": usable_summary,
             "retries_used": retries_used,
             "used_fallback": used_fallback,
             "from_plan_queue": from_plan_queue,
             "cost_usd": round(cost_usd, 6),
         }
         with self._lock:
+            if used_fallback:
+                self._battle_had_fallback = True
             self._battle_steps.append(step_record)
             self._recent_step_feed.append(step_record)
 

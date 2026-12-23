@@ -437,3 +437,49 @@ def test_rance10_card_select_advisor_default_readonly_and_optin_autopick(tmp_pat
     assert adv2 is not None
     assert adv2["auto_picked"] is True
     assert (bridge_dir / "card_command.r10").read_text(encoding="ascii").splitlines() == ["2", "1"]
+
+
+def test_smart_review_skips_easy_mob_and_grounds_no_usable_attack_in_transcript(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    # Normal mob (is_boss=0, grade=1), 0 usable attack skills left, only defence + end_turn
+    easy_tsv = "\n".join(
+        [
+            "HEADER\t1\t1\t0\t1\t8\t3\t2\t1\t10\t2",
+            "ALLY\t4800\t5000\t1000\t100\t100\t0\t0\t0\t0\t0\t0\t0\t0",
+            "ENEMY\t普通哥布林\t200\t1000\t100\t0\t0\t0\t0\t0\t0",
+            "SKILL\t0\t0\t兰斯\t400\t101\t兰斯攻击\t1\t0\t1\t100\t0\t1\t物理攻击",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((easy_tsv + "\n").encode("gbk"))
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    adapter.attach()
+    stub_llm = _StubReviewLLM()
+    router = DecisionRouter(RoutingConfig(strategy="fast_llm"), fast_model="deepseek-chat", smart_model="deepseek-chat", llm_client=stub_llm)
+    engine = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(
+            enable_turn_plan=False,
+            enable_post_battle_review=True,
+            review_only_notable_battles=True,
+            review_min_hp_loss_ratio=0.25,
+            review_min_turns=3,
+        ),
+        llm_client=stub_llm,
+    )
+    assert engine.step() is not None
+    # Transcript must explicitly state that NO usable attack skills remained
+    transcript, _, _, _ = engine._format_battle_transcript("victory")
+    assert "无可用攻击技" in transcript
+    # Easy 1-turn grade=1 mob with <25% HP loss should NOT trigger LLM review
+    assert engine.generate_battle_review("victory") is None
+    assert len(stub_llm.review_calls) == 0
+
+    # Elite (grade=2) battle MUST trigger review
+    elite_tsv = easy_tsv.replace("HEADER\t1\t1\t0\t1\t8\t3\t2\t1\t10\t2", "HEADER\t2\t1\t0\t1\t8\t3\t2\t2\t10\t2")
+    (bridge_dir / "state.r10").write_bytes((elite_tsv + "\n").encode("gbk"))
+    assert engine.step() is not None
+    rev = engine.generate_battle_review("victory")
+    assert rev is not None and len(stub_llm.review_calls) == 1

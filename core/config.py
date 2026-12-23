@@ -50,6 +50,10 @@ class EngineConfig(BaseModel):
     max_session_tokens: Optional[int] = Field(default=None, ge=100)
     max_session_cost_usd: Optional[float] = Field(default=1.0, gt=0.0)
     enable_post_battle_review: bool = False
+    # Smart review filtering: when True, skip LLM review for easy low-loss trash mob fights
+    review_only_notable_battles: bool = False
+    review_min_hp_loss_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
+    review_min_turns: int = Field(default=3, ge=1, le=20)
     # Post-battle card selection: False = read-only advisor in HUD (default); True = auto-click selected card
     enable_auto_pick_card: bool = False
 

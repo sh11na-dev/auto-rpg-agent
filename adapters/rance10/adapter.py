@@ -308,6 +308,7 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 shield=0,
                 buffs=enemy_buffs,
                 intent=intent_text,
+                extra={"grade": enemy_grade},
             )
         ],
         available_actions=actions,
@@ -581,7 +582,10 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         if override:
             return override
         return (
-            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗（单敌对阵我方共享 HP 部队）。"
-            "优先关注当前 AP/每回合恢复 AP、0费连击技能衔接、敌方弱点/护盾/支援效果/异常耐性与预定行动、"
-            "以及全局部队等级加成与支援被动；高威胁回合可用 defence(1 AP) 减伤，无高收益动作或 AP 不足时选择 end_turn 结束回合。"
+            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗（单敌对阵我方共享 HP 部队），请严格遵守以下核心系统机制：\n"
+            "1. 技能使用限制：每张角色卡的主动技能每回合通常仅能使用 1 次，使用后本回合即变为不可用（usable=false）。若攻击技能已全部打完仍有剩余 AP，只能视敌方威胁在全军防御（defence，1AP）或结束回合（end_turn，保留 AP）之间抉择。\n"
+            "2. AP 积攒与保留：本回合未用完的 AP 会保留到下回合（最高不超过 max_AP）。面对低威胁杂兵或下回合需要高费大招/治疗时，主动结束回合攒 AP 往往比强行消耗 1 AP 更有价值。\n"
+            "3. 连击（Combo）倍率：同回合内先释放 0 费技能或低费铺垫技叠高 combo，再释放高倍率主力输出技，伤害收益更高。\n"
+            "4. 短战 vs 长战取舍：1-2 回合能速杀的低威胁杂兵优先直伤爆发，不必浪费 AP 挂燃烧/毒等慢速 DOT；3 回合以上的精英/魔人/Boss 战则应重视破防、减攻、异常状态（毒/燃/休克/封印）与护盾支援。\n"
+            "5. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。"
         )

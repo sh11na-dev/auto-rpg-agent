@@ -44,6 +44,10 @@ engine:
   max_session_cost_usd: 1.0
   # Optional: generate a short AI tactical debrief after each battle finishes
   enable_post_battle_review: false
+  # When true, skip LLM review on easy low-loss trash mob fights (only review Boss/Elite/high-HP-loss/long battles)
+  review_only_notable_battles: true
+  review_min_hp_loss_ratio: 0.25
+  review_min_turns: 3
 
 knowledge:
   # Automatically inject adapter codex.json notes (skills, items, bosses, statuses) into BattleState

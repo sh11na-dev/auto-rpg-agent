@@ -77,8 +77,8 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_FloatToStr"
-LEGACY_PATCH_MARKER_FUNCS = ("AutoRPG_DumpState", "AutoRPG_DumpCardSelect")
+PATCH_MARKER_FUNC = "AutoRPG_OnResultFrame"
+LEGACY_PATCH_MARKER_FUNCS = ("AutoRPG_DumpState", "AutoRPG_DumpCardSelect", "AutoRPG_FloatToStr")
 
 
 @dataclass
@@ -295,6 +295,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_CARD_SKILL = s_idx("CAND_SKILL\t")
     S_PARTY_CARD = s_idx("PARTY_CARD\t")
     S_CARD_IDLE = s_idx("CARD_IDLE\t")
+    S_AUTO_RES_FLAG = s_idx("auto_result.flag")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -307,8 +308,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_CARD_WAIT = orig_glob_count + 6
     G_CARD_SEQ = orig_glob_count + 7
     G_CARD_TICK = orig_glob_count + 8
+    G_RESULT = orig_glob_count + 9
+    G_RES_TICK = orig_glob_count + 10
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
+    ST_SCENE_RESULT = sym.st("SceneBattleResult")
     ST_SCENE_GETCARD = sym.st("SceneGetCard")
     ST_GETCARD_VIEW = sym.st("GetCardView")
     ST_BATTLE_PLAYER = sym.st("BattlePlayer")
@@ -347,6 +351,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_card_waiting", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_card_seq", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_card_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_result", AinType(AIN_REF_STRUCT, ST_SCENE_RESULT, 0), -1, enc),
+            _pack_global_var("g_autorpg_res_tick", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -443,6 +449,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     FN_SGC_CTOR = sym.fn("SceneGetCard@0", nr_args=4)
     FN_SGC_INIT2 = sym.fn("SceneGetCard@2", nr_args=0)
+    FN_SBR_CTOR = sym.fn("SceneBattleResult@0", nr_args=1)
+    FN_SBR_INIT2 = sym.fn("SceneBattleResult@2", nr_args=0)
+    FN_SBR_ONCLICK = sym.fn("SceneBattleResult@OnClick", nr_args=0)
     FN_GCVC_FADEIN = sym.fn("GetCardViewCollection@FadeIn", nr_args=0)
     FN_GCVC_ONCLICK = sym.fn("GetCardViewCollection@OnClick", nr_args=1)
     FN_GCV_SET_SEL = sym.fn("GetCardView@SetSelectable", nr_args=0)
@@ -519,6 +528,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_BL_TEXT = sym.member("BattleLog", "m_text")
 
     M_SGC_VIEW = sym.member("SceneGetCard", "m_view")
+    M_SBR_STACK = sym.member("SceneBattleResult", "m_sceneStack")
+    M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
     M_SGC_BOXTYPE = sym.member("SceneGetCard", "m_cardBoxType")
     M_SGC_STACK = sym.member("SceneGetCard", "m_sceneStack")
     M_SGC_COUNT = sym.member("SceneGetCard", "m_count")
@@ -546,6 +557,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_CARD_READY = orig_fn_count + 12
     FN_ON_CARD_BUSY = orig_fn_count + 13
     FN_ON_CARD_FRAME = orig_fn_count + 14
+    FN_ON_RES_FRAME = orig_fn_count + 15
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -1671,6 +1683,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_WRITE_IDLE)
     cb.label("fr_ret")
     cb.emit(OP_CALLFUNC, FN_ON_CARD_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_RES_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -2162,6 +2175,88 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     )
 
     # =========================================================================
+    # FN 15: AutoRPG_OnResultFrame() -> void
+    #   When opt-in `.autorpg_bridge/auto_result.flag` is present (controlled by
+    #   Python when auto-pick-card is enabled & unpaused), advances SceneBattleResult
+    #   at m_state == 1 (EXP summary) and m_state == 3 (treasure chest -> SceneGetCard).
+    #   Never clicks when a rank-up / story dialog is active (IsActive == 0).
+    # =========================================================================
+    res_locals = [
+        _VarSpec("r_st", AinType(AIN_INT, -1, 0)),  # 0
+    ]
+    cb.emit(OP_FUNC, FN_ON_RES_FRAME)
+    addr_res_frame = cb.pc
+    load_g(G_RESULT)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "rfr_ret")
+
+    # If SceneBattleResult finished, release ref
+    load_g(G_RESULT)
+    cb.emit(OP_PUSH, M_SBR_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "rfr_clear")
+
+    # Yield while any child popup / rank-up / menu is on top of SceneStack
+    load_g(G_RESULT)
+    cb.emit(OP_PUSH, M_SBR_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "rfr_reset_tick")
+
+    # Only advance at clickable wait states: m_state == 1 (EXP) or m_state == 3 (Treasure)
+    set_l_int(
+        0,
+        lambda: (
+            load_g(G_RESULT),
+            cb.emit(OP_PUSH, M_SBR_STATE),
+            cb.emit(OP_REF),
+        ),
+    )
+    load_l(0)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "rfr_clickable")
+    load_l(0)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "rfr_reset_tick")
+
+    cb.label("rfr_clickable")
+    # Brief ~0.3s delay (18 frames) so UI settles smoothly
+    set_g_int(G_RES_TICK, lambda: (load_g(G_RES_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_RES_TICK)
+    cb.emit(OP_PUSH, 18)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "rfr_ret")
+    set_g_int(G_RES_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_RES_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "rfr_ret")
+
+    # Trigger native SceneBattleResult@OnClick()
+    load_g(G_RESULT)
+    cb.emit(OP_PUSH, FN_SBR_ONCLICK)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit(OP_RETURN)
+
+    cb.label("rfr_clear")
+    clear_ref_g(G_RESULT)
+    cb.label("rfr_reset_tick")
+    set_g_int(G_RES_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("rfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_RES_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_res_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, res_locals, enc)
+    )
+
+    # =========================================================================
     # THREE 6-BYTE TRAMPOLINES
     # =========================================================================
     # 1. SceneBattle@0 prologue:
@@ -2295,7 +2390,23 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_CARD_BUSY)
     cb.emit(OP_JUMP, c_click_patch + 6)  # original RETURN
 
-    # Finalize appended code & apply all 7 exact 6-byte JUMP patches
+    # 8. SceneBattleResult@0 prologue (`CALLMETHOD 0` calling SceneBattleResult@2 at +8)
+    sbr0_addr = ain.functions[FN_SBR_CTOR].address
+    expected_sbr0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SBR_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[sbr0_addr : sbr0_addr + 14]) != expected_sbr0:
+        raise ValueError(f"Unexpected SceneBattleResult@0 prologue at 0x{sbr0_addr:x}")
+    sbr0_patch_addr = sbr0_addr + 8
+    tramp_sbr0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_RESULT, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_RES_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, sbr0_addr + 14)
+
+    # Finalize appended code & apply all 8 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -2304,6 +2415,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, c_ready1_patch, OP_JUMP, tramp_card_ready1)
     struct.pack_into("<Hi", orig_code, c_ready2_patch, OP_JUMP, tramp_card_ready2)
     struct.pack_into("<Hi", orig_code, c_click_patch, OP_JUMP, tramp_card_click)
+    struct.pack_into("<Hi", orig_code, sbr0_patch_addr, OP_JUMP, tramp_sbr0)
     new_code = bytes(orig_code) + appended_code
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
@@ -2321,7 +2433,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 9)
+        + struct.pack("<i", old_glob_cnt + 11)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -2358,13 +2470,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 9:
+    if len(verified.globals) != old_glob_cnt + 11:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 9,
+        "added_globals": 11,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {
@@ -2375,5 +2487,6 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "GetCardViewCollection@SetSelectableLambda": hex(c_ready1_patch),
             "GetCardViewCollection@FadeIn": hex(c_ready2_patch),
             "GetCardViewCollection@OnClick": hex(c_click_patch),
+            "SceneBattleResult@0": hex(sbr0_patch_addr),
         },
     }

@@ -564,8 +564,26 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_command_path = self.bridge_dir / "command.r10"
         self.r10_card_state_path = self.bridge_dir / "card_select.r10"
         self.r10_card_command_path = self.bridge_dir / "card_command.r10"
+        self.r10_auto_result_flag = self.bridge_dir / "auto_result.flag"
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+
+    def detach(self) -> None:
+        self.set_auto_advance_result(False)
+        super().detach()
+
+    def set_auto_advance_result(self, enabled: bool) -> None:
+        """Toggle opt-in auto-click through SceneBattleResult -> SceneGetCard (only when auto-pick is on & unpaused)."""
+        try:
+            if enabled:
+                self.bridge_dir.mkdir(parents=True, exist_ok=True)
+                if not self.r10_auto_result_flag.exists():
+                    self.r10_auto_result_flag.write_text("1\n", encoding="ascii")
+            else:
+                if self.r10_auto_result_flag.exists():
+                    self.r10_auto_result_flag.unlink()
+        except OSError:
+            pass
 
     def read_card_select(self) -> Optional[Dict[str, Any]]:
         """Read active post-battle treasure card-selection snapshot if present."""

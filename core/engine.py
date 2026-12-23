@@ -117,18 +117,30 @@ class BattleEngine:
         with self._lock:
             return self._paused
 
+    def _sync_adapter_auto_result(self) -> None:
+        sync_fn = getattr(self.adapter, "set_auto_advance_result", None)
+        if callable(sync_fn):
+            with self._lock:
+                enabled = bool(self.config.enable_auto_pick_card) and (not self._paused)
+            sync_fn(enabled)
+
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = paused
             if paused:
                 self._planned_queue.clear()
+                self._planned_turn_key = None
+        self._sync_adapter_auto_result()
 
     def toggle_pause(self) -> bool:
         with self._lock:
             self._paused = not self._paused
             if self._paused:
                 self._planned_queue.clear()
-            return self._paused
+                self._planned_turn_key = None
+            res = self._paused
+        self._sync_adapter_auto_result()
+        return res
 
     def request_single_step(self) -> None:
         """Allow exactly one AI decision step while paused (useful during live debugging)."""
@@ -171,6 +183,7 @@ class BattleEngine:
     def set_auto_pick_card_enabled(self, enabled: bool) -> None:
         with self._lock:
             self.config.enable_auto_pick_card = bool(enabled)
+        self._sync_adapter_auto_result()
 
     def poll_card_selection(self) -> Optional[Dict[str, Any]]:
         """Poll optional post-battle card selection; always advises, auto-picks ONLY when enabled."""
@@ -884,55 +897,70 @@ class BattleEngine:
         self._stop_requested = False
         self.halt_reason = None
         active_battle_had_steps = False
+        self._sync_adapter_auto_result()
 
-        while not self._stop_requested:
-            if max_steps is not None and len(results) >= max_steps:
-                break
-
-            in_battle = self.adapter.is_in_battle()
-            if not in_battle:
-                animating = bool(getattr(self.adapter, "is_awaiting_animation", lambda: False)())
-                if active_battle_had_steps and not animating and self.config.enable_post_battle_review:
-                    outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
-                    self.generate_battle_review(outcome=outcome)
-                    active_battle_had_steps = False
-                elif not animating:
-                    active_battle_had_steps = False
-                if wait_when_idle:
-                    self.poll_card_selection()
-                if not wait_when_idle:
+        try:
+            while not self._stop_requested:
+                if max_steps is not None and len(results) >= max_steps:
                     break
-                sleep_fn(self.config.poll_interval_seconds)
-                continue
 
-            allow_step = True
-            with self._lock:
-                if self._paused:
-                    if self._single_step_budget > 0:
-                        self._single_step_budget -= 1
-                        allow_step = True
-                    else:
-                        allow_step = False
+                in_battle = self.adapter.is_in_battle()
+                if not in_battle:
+                    animating = bool(getattr(self.adapter, "is_awaiting_animation", lambda: False)())
+                    if not animating:
+                        # Battle ended (or idle outside battle): clear stale Turn Plan & diff state
+                        # so consecutive battles against the same enemy never replay leftover plan steps!
+                        self._planned_queue.clear()
+                        self._planned_turn_key = None
+                        self._planned_route = None
+                        self._prev_state = None
+                        self._last_fingerprint = None
+                        self._stall_count = 0
+                    if active_battle_had_steps and not animating and self.config.enable_post_battle_review:
+                        outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
+                        self.generate_battle_review(outcome=outcome)
+                        active_battle_had_steps = False
+                    elif not animating:
+                        active_battle_had_steps = False
+                    if wait_when_idle:
+                        self.poll_card_selection()
+                    if not wait_when_idle:
+                        break
+                    sleep_fn(self.config.poll_interval_seconds)
+                    continue
 
-            if not allow_step:
-                # Keep live HUD updated with current state while paused in battle
-                try:
-                    preview = self.adapter.read_state()
-                    with self._lock:
-                        self._last_enriched_state = preview
-                except Exception:
-                    pass
-                if not wait_when_idle:
-                    break
-                sleep_fn(self.config.poll_interval_seconds)
-                continue
+                allow_step = True
+                with self._lock:
+                    if self._paused:
+                        if self._single_step_budget > 0:
+                            self._single_step_budget -= 1
+                            allow_step = True
+                        else:
+                            allow_step = False
 
-            result = self.step()
-            if result is not None:
-                active_battle_had_steps = True
-                results.append(result)
-                if self.config.action_delay_seconds > 0:
-                    sleep_fn(self.config.action_delay_seconds)
+                if not allow_step:
+                    # Keep live HUD updated with current state while paused in battle
+                    try:
+                        preview = self.adapter.read_state()
+                        with self._lock:
+                            self._last_enriched_state = preview
+                    except Exception:
+                        pass
+                    if not wait_when_idle:
+                        break
+                    sleep_fn(self.config.poll_interval_seconds)
+                    continue
+
+                result = self.step()
+                if result is not None:
+                    active_battle_had_steps = True
+                    results.append(result)
+                    if self.config.action_delay_seconds > 0:
+                        sleep_fn(self.config.action_delay_seconds)
+        finally:
+            sync_fn = getattr(self.adapter, "set_auto_advance_result", None)
+            if callable(sync_fn):
+                sync_fn(False)
 
         if active_battle_had_steps and not self.adapter.is_in_battle() and self.config.enable_post_battle_review:
             outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")

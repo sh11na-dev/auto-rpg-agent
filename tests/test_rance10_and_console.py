@@ -433,10 +433,18 @@ def test_rance10_card_select_advisor_default_readonly_and_optin_autopick(tmp_pat
     # 2. Opt-in auto-pick mode on next card_seq=2: writes card_command.r10 with exact seq & index
     (bridge_dir / "card_select.r10").write_bytes((card_tsv.replace("CARD_HEADER\t1\t", "CARD_HEADER\t2\t") + "\n").encode("gbk"))
     engine.set_auto_pick_card_enabled(True)
+    # Auto-result flag is created when unpaused & auto-pick enabled, removed when paused or disabled
+    assert (bridge_dir / "auto_result.flag").exists()
+    engine.set_paused(True)
+    assert not (bridge_dir / "auto_result.flag").exists()
+    engine.set_paused(False)
+    assert (bridge_dir / "auto_result.flag").exists()
     adv2 = engine.poll_card_selection()
     assert adv2 is not None
     assert adv2["auto_picked"] is True
     assert (bridge_dir / "card_command.r10").read_text(encoding="ascii").splitlines() == ["2", "1"]
+    engine.set_auto_pick_card_enabled(False)
+    assert not (bridge_dir / "auto_result.flag").exists()
 
 
 def test_smart_review_skips_easy_mob_and_grounds_no_usable_attack_in_transcript(tmp_path: Path):

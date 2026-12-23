@@ -498,10 +498,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_PARTY_GET_LEADER = sym.fn("Party@GetLeader", nr_args=1)
     FN_PARTY_FIND_CARD = sym.fn("Party@FindIndexFromCardId", nr_args=1)
     FN_PARTY_SET_AUTO = sym.fn("Party@SetCardIdAutoWithIndex", nr_args=2)
+    FN_PARTY_SET_AVAIL_CNT = sym.fn("Party@SetAvailableCount", nr_args=1)
     FN_PARTY_RECALC = sym.fn("Party@RecalcStatus", nr_args=0)
 
     FN_CARD_ID = sym.fn("PlayerCard@Id::get", nr_args=0)
     FN_IS_ORG_CARD = sym.fn("isOrganizableCard", nr_args=1, first_arg_type=AIN_REF_STRUCT)
+    FN_IS_ORG_CARD_ID = sym.fn("isOrganizableCard", nr_args=1, first_arg_type=AIN_STRING)
 
     FN_LEADER_IS_EXIST = sym.fn("LeaderCard@IsExist", nr_args=0)
     FN_LEADER_CARD_ID = sym.fn("LeaderCard@CardId::get", nr_args=0)
@@ -578,6 +580,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_PB_GET = sym.fn("PartyBonusSwitcher@GetRef", nr_args=1)
     FN_PB_GET_PT = sym.fn("PartyBonusSwitcher@GetPoint", nr_args=0)
     FN_PB_AVAIL_PT = sym.fn("PartyBonusSwitcher@GetAvailablePoint", nr_args=0)
+    FN_PB_LEADER_CNT = sym.fn("PartyBonusSwitcher@GetLeaderCount", nr_args=0)
     FN_PB_SET_USE = sym.fn("PartyBonusSwitcher@SetUse", nr_args=2)
     FN_PB_IS_USE = sym.fn("PartyBonus@IsUse::get", nr_args=0)
     FN_PB_IS_FIXED = sym.fn("PartyBonus@IsFixed::get", nr_args=0)
@@ -866,7 +869,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     func_entries.append(
         _pack_func_entry(
             addr_flt_str,
-            PATCH_MARKER_FUNC,
+            "AutoRPG_FloatToStr",
             AinType(AIN_STRING, -1, 0),
             1,
             [_VarSpec("v", AinType(AIN_FLOAT, -1, 0))],
@@ -1963,6 +1966,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_l(F_CARDID)
     cb.emit(OP_CALLHLL, HLL_STR_EMPTY[0], HLL_STR_EMPTY[1], -1)
     cb.emit_jump(OP_IFNZ, "fr_swap_fail")
+    # Guard: verify card_id actually exists and is deployable before SetCardIdAutoWithIndex!
+    load_l(F_CARDID)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLFUNC, FN_IS_ORG_CARD_ID)
+    cb.emit_jump(OP_IFZ, "fr_swap_fail")
     # Apply swap identically to CardSwitcher + SceneBattle@OnClickParty
     cb.emit(OP_CALLFUNC, FN_CS_ERASE_HASTE)
     load_g(G_PARTY)
@@ -3411,13 +3419,22 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_l(MF_OPV)
     load_l(MF_OPI)
     cb.emit(OP_CALLMETHOD, 2)
+    # Sync party available slot count immediately in case `增加领队格子` was toggled
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_SET_AVAIL_CNT)
+    emit_method0_on_g(G_PARTY_BONUS, FN_PB_LEADER_CNT)
+    cb.emit(OP_CALLMETHOD, 1)
     cb.emit_jump(OP_JUMP, "mfr_op_next")
 
-    # op_kind == 2 -> g_party.SetCardIdAutoWithIndex(op_i, op_s)
+    # op_kind == 2 -> g_party.SetCardIdAutoWithIndex(op_i, op_s) (guarded by isOrganizableCard)
     cb.label("mfr_op_chk2")
     load_l(MF_KIND)
     cb.emit(OP_PUSH, 2)
     cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "mfr_op_next")
+    load_l(MF_OPS)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLFUNC, FN_IS_ORG_CARD_ID)
     cb.emit_jump(OP_IFZ, "mfr_op_next")
     load_g(G_PARTY)
     cb.emit(OP_PUSH, FN_PARTY_SET_AUTO)
@@ -3840,12 +3857,21 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_l(BF_OPV)
     load_l(BF_OPI)
     cb.emit(OP_CALLMETHOD, 2)
+    # Sync party available slot count immediately in case `增加领队格子` was toggled
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_SET_AVAIL_CNT)
+    emit_method0_on_g(G_PARTY_BONUS, FN_PB_LEADER_CNT)
+    cb.emit(OP_CALLMETHOD, 1)
     cb.emit_jump(OP_JUMP, "bfr_op_next")
 
     cb.label("bfr_op_chk2")
     load_l(BF_KIND)
     cb.emit(OP_PUSH, 2)
     cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "bfr_op_next")
+    load_l(BF_OPS)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLFUNC, FN_IS_ORG_CARD_ID)
     cb.emit_jump(OP_IFZ, "bfr_op_next")
     load_g(G_PARTY)
     cb.emit(OP_PUSH, FN_PARTY_SET_AUTO)

@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Tuple
 from adapters.rance10.ain_parser import (
     AIN_ARRAY,
     AIN_BOOL,
+    AIN_FLOAT,
     AIN_INT,
     AIN_STRING,
     AIN_STRUCT,
@@ -76,7 +77,8 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_DumpCardSelect"
+PATCH_MARKER_FUNC = "AutoRPG_FloatToStr"
+LEGACY_PATCH_MARKER_FUNCS = ("AutoRPG_DumpState", "AutoRPG_DumpCardSelect")
 
 
 @dataclass
@@ -227,11 +229,16 @@ def is_battle_hook_installed(plain: bytes) -> bool:
 def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     """Patch plain (decompressed) Rance10.ain bytes with AutoRPG battle hooks.
 
-    Idempotent: if already patched, returns `(plain, {"already_patched": True})`.
+    Idempotent: if already patched with current version, returns `(plain, {"already_patched": True})`.
     """
     ain = parse_ain_bytes(plain)
-    if any(fn.name == PATCH_MARKER_FUNC for fn in ain.functions):
+    existing_names = {fn.name for fn in ain.functions}
+    if PATCH_MARKER_FUNC in existing_names:
         return plain, {"already_patched": True}
+    if any(m in existing_names for m in LEGACY_PATCH_MARKER_FUNCS):
+        raise ValueError(
+            "Rance10.ain contains an older AutoRPG hook version; restore from Rance10.ain.autorpg.bak first."
+        )
 
     sym = _SymbolTable(ain)
     enc = ain.encoding
@@ -316,6 +323,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     ST_ENEMY_SK_COL = sym.st("EnemySkillActionCollection")
     ST_ENEMY_SK = sym.st("EnemySkillAction")
     ST_PLAYER_SKILL = sym.st("PlayerSkill")
+    ST_SKILL_EFFECT_COL = sym.st("PlayerSkillEffectCollection")
     ST_LEADER_CARD = sym.st("LeaderCard")
     ST_PLAYER_CARD = sym.st("PlayerCard")
     ST_PARTY_BONUS = sym.st("PartyBonus")
@@ -361,6 +369,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     HLL_STR_EMPTY = sym.hll("String", "Empty", 1)
     HLL_STR_REPLACE = sym.hll("String", "Replace", 3)
     HLL_INT_STRING = sym.hll("Int", "String", 1)
+    HLL_FLT_STRING = sym.hll("Float", "String", 2)
     HLL_ARR_FREE = sym.hll("Array", "Free", 1)
     HLL_ARR_NUMOF = sym.hll("Array", "Numof", 1)
     HLL_ARR_AT = sym.hll("Array", "At", 2)
@@ -426,6 +435,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_CARD_ORG_ID = sym.fn("PlayerCard@OrganizationId::get", nr_args=0)
     FN_CARD_TYPE_STR = sym.fn("PlayerCard@GetTypeString", nr_args=0)
     FN_CARD_EVENT_STR = sym.fn("PlayerCard@GetOnGetEventTypeString", nr_args=0)
+    FN_CARD_ELEMENT = sym.fn("PlayerCard@ElementType::get", nr_args=0)
     FN_CARD_SKILLS = sym.fn("PlayerCard@Skills::get", nr_args=0)
     FN_SKILL_COST_AP = sym.fn("PlayerSkill@CostAp::get", nr_args=0)
 
@@ -441,8 +451,16 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SKILL_NAME = sym.fn("PlayerSkill@Name::get", nr_args=0)
     FN_SKILL_DESC = sym.fn("PlayerSkill@Desc::get", nr_args=0)
     FN_SKILL_KIND = sym.fn("PlayerSkill@Kind::get", nr_args=0)
+    FN_SKILL_ACTION_PROC = sym.fn("PlayerSkill@ActionProcessType::get", nr_args=0)
+    FN_SKILL_IS_ATTACK = sym.fn("PlayerSkill@IsAttack::get", nr_args=0)
+    FN_SKILL_HEAL_PCT = sym.fn("PlayerSkill@GetHealPercentage", nr_args=0)
+    FN_SKILL_EFFECTS = sym.fn("PlayerSkill@Effects::get", nr_args=0)
+    FN_EFF_GET_VALUES = sym.fn("PlayerSkillEffectCollection@GetValues", nr_args=1)
     FN_SKILL_PER = sym.fn("PlayerSkill@PerSkill::get", nr_args=0)
     FN_SKILL_IS_SPECIAL = sym.fn("PlayerSkill@IsSpecial::get", nr_args=0)
+
+    FN_SKILL_ATK_RATIO = sym.fn("SkillAttackRatioCalculator::GetRatio", nr_args=2)
+    FN_ENEMY_TYPE_CHECK = sym.fn("EnemyTypeChecker::Check", nr_args=1)
 
     FN_AP_CALC = sym.fn("SkillApCostCalculator::Calc", nr_args=2, first_arg_type=AIN_INT)
     FN_AP_COST_GET = sym.fn("SkillApCost@Cost::get", nr_args=0)
@@ -453,6 +471,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ENEMY_HPMAX = sym.fn("Enemy@HpMax::get", nr_args=0)
     FN_ENEMY_IS_BOSS = sym.fn("Enemy@IsBoss::get", nr_args=0)
     FN_ENEMY_GRADE = sym.fn("Enemy@Grade::get", nr_args=0)
+    FN_ENEMY_TYPE = sym.fn("Enemy@Type::get", nr_args=0)
+    FN_GET_ENEMY_TYPE_STR = sym.fn("TadaFunc::GetEnemyTypeString", nr_args=1)
     FN_ENEMY_ACTIONS = sym.fn("Enemy@Actions::get", nr_args=0)
     FN_EA_CURRENT = sym.fn("EnemyActionCollection@Current::get", nr_args=0)
     FN_EA_SKILL_ACTS = sym.fn("EnemyAction@SkillActions::get", nr_args=0)
@@ -510,19 +530,20 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     # ---- New function indices ----
     orig_fn_count = len(ain.functions)
     FN_INT_STR = orig_fn_count + 0
-    FN_CLEAN = orig_fn_count + 1
-    FN_ENSURE_DIR = orig_fn_count + 2
-    FN_WRITE_IDLE = orig_fn_count + 3
-    FN_ON_ENTER = orig_fn_count + 4
-    FN_DUMP_STATE = orig_fn_count + 5
-    FN_ON_SEL = orig_fn_count + 6
-    FN_ON_FRAME = orig_fn_count + 7
-    FN_WRITE_CARD_IDLE = orig_fn_count + 8
-    FN_ON_CARD_ENTER = orig_fn_count + 9
-    FN_DUMP_CARD = orig_fn_count + 10
-    FN_ON_CARD_READY = orig_fn_count + 11
-    FN_ON_CARD_BUSY = orig_fn_count + 12
-    FN_ON_CARD_FRAME = orig_fn_count + 13
+    FN_FLT_STR = orig_fn_count + 1
+    FN_CLEAN = orig_fn_count + 2
+    FN_ENSURE_DIR = orig_fn_count + 3
+    FN_WRITE_IDLE = orig_fn_count + 4
+    FN_ON_ENTER = orig_fn_count + 5
+    FN_DUMP_STATE = orig_fn_count + 6
+    FN_ON_SEL = orig_fn_count + 7
+    FN_ON_FRAME = orig_fn_count + 8
+    FN_WRITE_CARD_IDLE = orig_fn_count + 9
+    FN_ON_CARD_ENTER = orig_fn_count + 10
+    FN_DUMP_CARD = orig_fn_count + 11
+    FN_ON_CARD_READY = orig_fn_count + 12
+    FN_ON_CARD_BUSY = orig_fn_count + 13
+    FN_ON_CARD_FRAME = orig_fn_count + 14
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -639,6 +660,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
         cb.emit(OP_CALLHLL, HLL_TF_WRITE[0], HLL_TF_WRITE[1], -1)
         cb.emit(OP_POP)
 
+    def tf_write_float(float_expr_fn) -> None:
+        float_expr_fn()
+        cb.emit(OP_CALLFUNC, FN_FLT_STR)
+        cb.emit(OP_CALLHLL, HLL_TF_WRITE[0], HLL_TF_WRITE[1], -1)
+        cb.emit(OP_POP)
+
     def tf_write_clean(owned_str_expr_fn) -> None:
         owned_str_expr_fn()
         cb.emit(OP_CALLFUNC, FN_CLEAN)
@@ -679,6 +706,28 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             AinType(AIN_STRING, -1, 0),
             1,
             [_VarSpec("v", AinType(AIN_INT, -1, 0))],
+            enc,
+        )
+    )
+
+    # =========================================================================
+    # FN 1: AutoRPG_FloatToStr(v: float) -> string (uses native Float.String HLL)
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_FLT_STR)
+    addr_flt_str = cb.pc
+    cb.emit(OP_PUSHLOCALPAGE)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_CALLHLL, HLL_FLT_STRING[0], HLL_FLT_STRING[1], -1)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_FLT_STR)
+    func_entries.append(
+        _pack_func_entry(
+            addr_flt_str,
+            PATCH_MARKER_FUNC,
+            AinType(AIN_STRING, -1, 0),
+            1,
+            [_VarSpec("v", AinType(AIN_FLOAT, -1, 0))],
             enc,
         )
     )
@@ -834,6 +883,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
         _VarSpec("tmp_str", AinType(AIN_STRING, -1, 0)),                                # 28
         _VarSpec("r_logline", AinType(AIN_REF_STRUCT, ST_BATTLE_LOG_LINE, 0)),          # 29
         _VarSpec("r_log", AinType(AIN_REF_STRUCT, ST_BATTLE_LOG, 0)),                   # 30
+        _VarSpec("r_eff", AinType(AIN_REF_STRUCT, ST_SKILL_EFFECT_COL, 0)),             # 31
+        _VarSpec("r_elemarr", AinType(80, -1, 1, AinType(AIN_INT, -1, 0))),             # 32
     ]
     L_I, L_J, L_N, L_M, L_SIDE = 0, 1, 2, 3, 4
     L_ROUND, L_AP, L_COMBO, L_BP, L_CS = 5, 6, 7, 8, 9
@@ -841,6 +892,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     L_EAC, L_EA, L_ESAC, L_ESA, L_SK = 14, 15, 16, 17, 18
     L_LDR, L_CARD, L_SKARR, L_PB, L_CPBARR, L_CPB = 19, 20, 21, 22, 23, 24
     L_APCOST, L_SC, L_LOGCOL, L_TMPSTR, L_LOGLINE, L_LOG = 25, 26, 27, 28, 29, 30
+    L_EFF, L_ELEMARR = 31, 32
 
     cb.emit(OP_FUNC, FN_DUMP_STATE)
     addr_dump = cb.pc
@@ -932,6 +984,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_s(S_TAB)
     tf_write_int(lambda: cb.emit(OP_PUSH, 0))
     cb.label("ea_wp_done")
+    tf_write_s(S_TAB)
+    tf_write_clean(
+        lambda: (
+            emit_method0_on_g(G_ENEMY, FN_ENEMY_TYPE),
+            cb.emit(OP_CALLFUNC, FN_GET_ENEMY_TYPE_STR),
+        )
+    )
     tf_write_s(S_NL)
     clear_ref_l(L_CS)
     clear_ref_l(L_BP)
@@ -970,6 +1029,63 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_NAME))
     tf_write_s(S_TAB)
     tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_DESC))
+    # Extended combat mechanics fields (cols 14..20):
+    #   card_element, action_proc_type, is_attack, atk_ratio_float, is_enemy_type_match, heal_pct, skill_element
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ELEMENT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_ACTION_PROC))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_IS_ATTACK))
+    tf_write_s(S_TAB)
+    tf_write_float(
+        lambda: (
+            cb.emit(OP_PUSH, 0),
+            load_l(L_SK),
+            cb.emit(OP_CALLFUNC, FN_SKILL_ATK_RATIO),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(
+        lambda: (
+            load_l(L_SK),
+            cb.emit(OP_CALLFUNC, FN_ENEMY_TYPE_CHECK),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_HEAL_PCT))
+    tf_write_s(S_TAB)
+    # Skill-level extra element from r_sk.Effects.GetValues(6) (composite element support)
+    store_owned_ref_l(L_EFF, lambda: emit_method0_on_l(L_SK, FN_SKILL_EFFECTS))
+    load_l(L_EFF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sk_no_elem")
+    store_owned_ref_l(
+        L_ELEMARR,
+        lambda: (
+            load_l(L_EFF),
+            cb.emit(OP_PUSH, FN_EFF_GET_VALUES),
+            cb.emit(OP_PUSH, 6),
+            cb.emit(OP_CALLMETHOD, 1),
+        ),
+    )
+    load_l(L_ELEMARR)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sk_no_elem")
+    load_l(L_ELEMARR)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFZ, "sk_no_elem")
+    tf_write_int(lambda: (load_l(L_ELEMARR), cb.emit(OP_PUSH, 0), cb.emit(OP_REF)))
+    cb.emit_jump(OP_JUMP, "sk_elem_done")
+    cb.label("sk_no_elem")
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    cb.label("sk_elem_done")
+    clear_ref_l(L_ELEMARR)
+    clear_ref_l(L_EFF)
     tf_write_s(S_NL)
     cb.label("eact_next")
     clear_ref_l(L_SK)
@@ -1204,6 +1320,63 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_int(lambda: (load_l(L_SC), cb.emit(OP_PUSH, FN_SC_IS_USED), load_l(L_J), cb.emit(OP_CALLMETHOD, 1)))
     tf_write_s(S_TAB)
     tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_DESC))
+    # Extended combat mechanics fields (cols 14..20):
+    #   card_element, action_proc_type, is_attack, atk_ratio_float, is_enemy_type_match, heal_pct, skill_element
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ELEMENT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_ACTION_PROC))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_IS_ATTACK))
+    tf_write_s(S_TAB)
+    tf_write_float(
+        lambda: (
+            cb.emit(OP_PUSH, 0),
+            load_l(L_SK),
+            cb.emit(OP_CALLFUNC, FN_SKILL_ATK_RATIO),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(
+        lambda: (
+            load_l(L_SK),
+            cb.emit(OP_CALLFUNC, FN_ENEMY_TYPE_CHECK),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_HEAL_PCT))
+    tf_write_s(S_TAB)
+    # Skill-level extra element from r_sk.Effects.GetValues(6) (composite element support)
+    store_owned_ref_l(L_EFF, lambda: emit_method0_on_l(L_SK, FN_SKILL_EFFECTS))
+    load_l(L_EFF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sk_no_elem")
+    store_owned_ref_l(
+        L_ELEMARR,
+        lambda: (
+            load_l(L_EFF),
+            cb.emit(OP_PUSH, FN_EFF_GET_VALUES),
+            cb.emit(OP_PUSH, 6),
+            cb.emit(OP_CALLMETHOD, 1),
+        ),
+    )
+    load_l(L_ELEMARR)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sk_no_elem")
+    load_l(L_ELEMARR)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFZ, "sk_no_elem")
+    tf_write_int(lambda: (load_l(L_ELEMARR), cb.emit(OP_PUSH, 0), cb.emit(OP_REF)))
+    cb.emit_jump(OP_JUMP, "sk_elem_done")
+    cb.label("sk_no_elem")
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    cb.label("sk_elem_done")
+    clear_ref_l(L_ELEMARR)
+    clear_ref_l(L_EFF)
     tf_write_s(S_NL)
 
     clear_ref_l(L_APCOST)
@@ -1805,6 +1978,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_TOTAL_ATK))
     tf_write_s(S_TAB)
     tf_write_clean(lambda: emit_method0_on_l(C_CARD, FN_CARD_EVENT_STR))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_ELEMENT))
     tf_write_s(S_NL)
 
     # Skills on this candidate card
@@ -1862,7 +2037,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_DUMP_CARD)
     func_entries.append(
-        _pack_func_entry(addr_dump_card, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, card_dump_locals, enc)
+        _pack_func_entry(addr_dump_card, "AutoRPG_DumpCardSelect", AinType(AIN_VOID, -1, 0), 0, card_dump_locals, enc)
     )
 
     # =========================================================================

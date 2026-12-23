@@ -210,8 +210,9 @@ class BattleEngine:
                 sk_parts.append(f"{sk['name']}[{sk['kind']} {sk['cost_ap']}AP]:{sk['desc'][:36]}")
             sk_str = " ; ".join(sk_parts) if sk_parts else "无技能详情"
             ev_str = f" [{c['on_get_event']}]" if c.get("on_get_event") else ""
+            elem_str = f" 属性:{c['element']}" if c.get("element") and c.get("element") != "无" else ""
             lines.append(
-                f"  - index={c['index']} | {c['name']} ({c['card_type']} / {c['rare_type']} / {c['get_state']}{ev_str} | "
+                f"  - index={c['index']} | {c['name']} ({c['card_type']} / {c['rare_type']} / {c['get_state']}{ev_str}{elem_str} | "
                 f"★{c['star']} 持有{c['count']} | HP:{c['hp']} ATK:{c['atk']}) | 技能: {sk_str}"
             )
         prompt_text = "\n".join(lines)

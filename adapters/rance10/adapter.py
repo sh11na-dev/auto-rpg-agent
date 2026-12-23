@@ -17,16 +17,20 @@ from core.protocol import ActionCommand, AvailableAction, BattleState, Entity
 _COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
 _SKILL_ID_RE = re.compile(r"^p(\d+)_s(\d+)$")
 
-_WEAK_POINT_NAMES = {
+_ELEMENT_NAMES = {
     0: "无",
-    1: "物理",
-    2: "魔法",
-    3: "火",
-    4: "冰",
-    5: "雷",
-    6: "光",
-    7: "暗",
-    8: "异常/特殊",
+    1: "炎",
+    2: "冰",
+    3: "雷",
+    4: "光",
+    5: "暗",
+    6: "特殊",
+}
+
+_ACTION_PROC_NAMES = {
+    2: "物理(近)",
+    3: "物理(远)",
+    4: "魔法",
 }
 
 
@@ -73,6 +77,12 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
         except (ValueError, AttributeError):
             return default
 
+    def _f(val: str, default: float = 0.0) -> float:
+        try:
+            return float(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
     seq = _i(first[1])
     turn = max(1, _i(first[2], 1))
     is_boss = _i(first[3]) != 0
@@ -85,9 +95,13 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     item_star = _i(first[10]) if len(first) > 10 else 0
 
     ally_hp, ally_max_hp = 1, 1
+    ally_patk, ally_matk = 0, 0
     ally_stats: List[str] = []
     enemy_name = "敌方单位"
+    enemy_type_str = ""
     enemy_hp, enemy_max_hp = 1, 1
+    enemy_pdef, enemy_mdef = 0, 0
+    enemy_wp_id = 0
     enemy_stats: List[str] = []
     weak_point_str = ""
     enemy_acts: List[str] = []
@@ -106,10 +120,12 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
             ally_hp = _i(parts[1])
             ally_max_hp = max(1, _i(parts[2], 1))
             if len(parts) >= 14:
+                ally_patk = _i(parts[4])
+                ally_matk = _i(parts[5])
                 stat_pairs = [
                     ("ATK", _i(parts[3])),
-                    ("物攻%", _i(parts[4])),
-                    ("魔攻%", _i(parts[5])),
+                    ("物攻%", ally_patk),
+                    ("魔攻%", ally_matk),
                     ("物防%", _i(parts[6])),
                     ("魔防%", _i(parts[7])),
                     ("回避%", _i(parts[8])),
@@ -125,10 +141,12 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
             enemy_hp = _i(parts[2])
             enemy_max_hp = max(1, _i(parts[3], 1))
             if len(parts) >= 9:
+                enemy_pdef = _i(parts[5])
+                enemy_mdef = _i(parts[6])
                 e_pairs = [
                     ("ATK", _i(parts[4])),
-                    ("物防%", _i(parts[5])),
-                    ("魔防%", _i(parts[6])),
+                    ("物防%", enemy_pdef),
+                    ("魔防%", enemy_mdef),
                     ("回避%", _i(parts[7])),
                     ("异常耐性%", _i(parts[8])),
                 ]
@@ -137,7 +155,10 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 wp = _i(parts[9])
                 show_wp = _i(parts[10]) != 0
                 if wp > 0 and show_wp:
-                    weak_point_str = f"弱点:{_WEAK_POINT_NAMES.get(wp, str(wp))}"
+                    enemy_wp_id = wp
+                    weak_point_str = f"弱点:{_ELEMENT_NAMES.get(wp, str(wp))}属性(+100%伤害)"
+            if len(parts) >= 12:
+                enemy_type_str = _strip_r10_tags(parts[11])
         elif tag == "ENEMY_ACT" and len(parts) >= 5:
             avail = _i(parts[1]) != 0
             sname = _strip_r10_tags(parts[3])
@@ -196,8 +217,73 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
             is_used = _i(parts[12]) != 0
             sk_desc = _strip_r10_tags(parts[13])
 
+            has_ext = len(parts) >= 20
+            card_elem_id = _i(parts[14]) if len(parts) >= 15 else 0
+            action_proc = _i(parts[15]) if len(parts) >= 16 else 0
+            is_attack_flag = (_i(parts[16]) != 0) if len(parts) >= 17 else None
+            atk_ratio = _f(parts[17]) if len(parts) >= 18 else 0.0
+            is_enemy_type_match = (_i(parts[18]) != 0) if len(parts) >= 19 else False
+            heal_pct = _i(parts[19]) if len(parts) >= 20 else 0
+            skill_elem_id = _i(parts[20]) if len(parts) >= 21 else 0
+
+            elem_ids = [e for e in (card_elem_id, skill_elem_id) if e > 0]
+            # Preserve order, deduplicate
+            uniq_elems = list(dict.fromkeys(elem_ids))
+            elem_label = "+".join(_ELEMENT_NAMES.get(e, str(e)) for e in uniq_elems) if uniq_elems else "无"
+            wp_match = (enemy_wp_id > 0) and (enemy_wp_id in uniq_elems)
+
             if sk_kind == 1:
-                extra_desc_parts = []
+                if is_attack_flag is True:
+                    cat = "magic" if action_proc == 4 else "attack"
+                elif heal_pct > 0:
+                    cat = "heal"
+                elif is_attack_flag is False:
+                    if any(k in sk_desc or k in sk_name for k in ("回复", "治疗", "治愈", "HP")):
+                        cat = "heal"
+                    elif any(k in sk_desc or k in sk_name for k in ("防御", "护盾", "障壁", "减伤")):
+                        cat = "defend"
+                    else:
+                        cat = "buff"
+                else:
+                    cat = "buff"
+                    if any(k in sk_desc or k in sk_name for k in ("攻击", "伤害", "倍", "斩", "魔法", "矢", "炮", "破", "突")):
+                        cat = "attack"
+                    elif any(k in sk_desc or k in sk_name for k in ("回复", "治疗", "治愈", "HP")):
+                        cat = "heal"
+                    elif any(k in sk_desc or k in sk_name for k in ("防御", "护盾", "障壁", "减伤")):
+                        cat = "defend"
+
+                extra_desc_parts: List[str] = []
+                est_dmg: Optional[int] = None
+                if is_attack_flag:
+                    proc_lbl = _ACTION_PROC_NAMES.get(action_proc, "攻击")
+                    extra_desc_parts.append(proc_lbl)
+                    if atk_ratio > 0:
+                        extra_desc_parts.append(f"倍率={atk_ratio:.2f}x")
+                    extra_desc_parts.append(f"属性={elem_label}")
+                    if wp_match:
+                        extra_desc_parts.append("★克制弱点(+100%)")
+                    if is_enemy_type_match:
+                        extra_desc_parts.append("★种族特攻(+100%)")
+                    # Pre-compute expected single-hit base damage using Rance 10 formula
+                    if card_atk > 0 and atk_ratio > 0:
+                        is_mag = action_proc == 4
+                        atk_mult = max(0.1, (100 + (ally_matk if is_mag else ally_patk)) / 100.0)
+                        def_mult = max(0.05, (100 - (enemy_mdef if is_mag else enemy_pdef)) / 100.0)
+                        final_add = (
+                            1.0
+                            + (1.0 if wp_match else 0.0)
+                            + (1.0 if is_enemy_type_match else 0.0)
+                            + (combo * 0.10)
+                        )
+                        est_dmg = max(1, int(round(card_atk * atk_ratio * atk_mult * def_mult * final_add)))
+                        extra_desc_parts.append(f"预估单段伤≈{est_dmg}")
+                elif heal_pct > 0:
+                    est_heal = int(round(ally_max_hp * heal_pct / 100.0))
+                    extra_desc_parts.append(f"回复={heal_pct}%最大HP(≈{est_heal})")
+                elif has_ext and uniq_elems:
+                    extra_desc_parts.append(f"属性={elem_label}")
+
                 if sk_desc:
                     extra_desc_parts.append(sk_desc)
                 extra_desc_parts.append(f"ATK={card_atk}")
@@ -207,13 +293,7 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                     extra_desc_parts.append("必杀/特殊")
                 if is_used:
                     extra_desc_parts.append("本回合已使用")
-                cat = "buff"
-                if any(k in sk_desc or k in sk_name for k in ("攻击", "伤害", "倍", "斩", "魔法", "矢", "炮", "破", "突")):
-                    cat = "attack"
-                elif any(k in sk_desc or k in sk_name for k in ("回复", "治疗", "治愈", "HP")):
-                    cat = "heal"
-                elif any(k in sk_desc or k in sk_name for k in ("防御", "护盾", "障壁", "减伤")):
-                    cat = "defend"
+
                 actions.append(
                     AvailableAction(
                         action_id=f"p{p_idx}_s{s_idx}",
@@ -224,7 +304,16 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                         usable=usable,
                         description=" | ".join(extra_desc_parts),
                         valid_targets=[],
-                        extra={"party_index": p_idx, "skill_index": s_idx, "skill_id": sk_id},
+                        extra={
+                            "party_index": p_idx,
+                            "skill_index": s_idx,
+                            "skill_id": sk_id,
+                            "element": elem_label,
+                            "atk_ratio": atk_ratio,
+                            "weak_point_match": wp_match,
+                            "race_effective": is_enemy_type_match,
+                            "est_damage": est_dmg,
+                        },
                     )
                 )
             else:
@@ -262,6 +351,8 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     )
 
     intent_parts = []
+    if enemy_type_str:
+        intent_parts.append(f"种族:{enemy_type_str}")
     if weak_point_str:
         intent_parts.append(weak_point_str)
     if enemy_acts:
@@ -308,7 +399,7 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 shield=0,
                 buffs=enemy_buffs,
                 intent=intent_text,
-                extra={"grade": enemy_grade},
+                extra={"grade": enemy_grade, "enemy_type": enemy_type_str, "weak_point_id": enemy_wp_id},
             )
         ],
         available_actions=actions,
@@ -364,6 +455,12 @@ def parse_r10_card_select_snapshot(text: str) -> Optional[Dict[str, Any]]:
         except (ValueError, AttributeError):
             return default
 
+    def _f(val: str, default: float = 0.0) -> float:
+        try:
+            return float(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
     seq = _i(first[1])
     remaining_picks = max(1, _i(first[2], 1))
     total_picks = max(1, _i(first[3], 1))
@@ -392,6 +489,7 @@ def parse_r10_card_select_snapshot(text: str) -> Optional[Dict[str, Any]]:
             raw_rare = _strip_r10_tags(parts[4]) or "Normal"
             raw_state = _strip_r10_tags(parts[5])
             raw_ev = _strip_r10_tags(parts[11])
+            elem_id = _i(parts[12]) if len(parts) >= 13 else 0
             cand = {
                 "index": idx,
                 "name": _strip_r10_tags(parts[2]) or f"卡牌#{idx + 1}",
@@ -403,6 +501,7 @@ def parse_r10_card_select_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 "org_id": _i(parts[8]),
                 "hp": _i(parts[9]),
                 "atk": _i(parts[10]),
+                "element": _ELEMENT_NAMES.get(elem_id, "无"),
                 "on_get_event": _CARD_EVENT_MAP.get(raw_ev, ""),
                 "skills": [],
             }
@@ -582,10 +681,14 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         if override:
             return override
         return (
-            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗（单敌对阵我方共享 HP 部队），请严格遵守以下核心系统机制：\n"
-            "1. 技能使用限制：每张角色卡的主动技能每回合通常仅能使用 1 次，使用后本回合即变为不可用（usable=false）。若攻击技能已全部打完仍有剩余 AP，只能视敌方威胁在全军防御（defence，1AP）或结束回合（end_turn，保留 AP）之间抉择。\n"
-            "2. AP 积攒与保留：本回合未用完的 AP 会保留到下回合（最高不超过 max_AP）。面对低威胁杂兵或下回合需要高费大招/治疗时，主动结束回合攒 AP 往往比强行消耗 1 AP 更有价值。\n"
-            "3. 连击（Combo）倍率：同回合内先释放 0 费技能或低费铺垫技叠高 combo，再释放高倍率主力输出技，伤害收益更高。\n"
-            "4. 短战 vs 长战取舍：1-2 回合能速杀的低威胁杂兵优先直伤爆发，不必浪费 AP 挂燃烧/毒等慢速 DOT；3 回合以上的精英/魔人/Boss 战则应重视破防、减攻、异常状态（毒/燃/休克/封印）与护盾支援。\n"
-            "5. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。"
+            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗（单敌对阵我方共享 HP 部队），请严格遵守以下核心系统机制与伤害公式：\n"
+            "1. 伤害与倍率公式：基础伤害 ≈ 角色ATK × 技能倍率 × (100%+物/魔攻%) × (100%-敌方物/魔防%) × (100%+最终加算区)。"
+            "最终加算区按**加算**叠加：弱点属性(+100%)、种族特攻(+100%，不重复叠加)、必杀(+100%)、连击Combo(当前连击数×10%)、异常联动(+100%：燃+炎/冻+冰/电+雷/睡眠中攻击)、弱体(+20%)。"
+            "每个攻击技能描述中已给出精确的【物理/魔法、倍率、属性、★克制弱点、★种族特攻、预估单段伤】，请优先参考这些数值（连击技/多段技请结合技能描述的段数综合估算）。\n"
+            "2. 技能使用限制：每张角色卡的主动技能每回合通常仅能使用 1 次，使用后本回合即变为不可用（usable=false）。若攻击技能已全部打完仍有剩余 AP，只能视敌方威胁在全军防御（defence，1AP）或结束回合（end_turn，保留 AP）之间抉择。\n"
+            "3. AP 积攒与保留：本回合未用完的 AP 会保留到下回合（最高不超过 max_AP）。面对低威胁杂兵或下回合需要高费大招/治疗时，主动结束回合攒 AP 往往比强行消耗 1 AP 更有价值。\n"
+            "4. 连击（Combo）顺序：每次攻击命中后 Combo +1（每层 +10% 伤害）。同回合内应先释放 0 费或低费低倍率铺垫技/异常技叠高 Combo，再释放高倍率、克制弱点或种族特攻的主力输出技。\n"
+            "5. 物理 vs 魔法抗性：关注敌方面板的物防%/魔防%，敌方高物防时优先用魔法技，高魔防时优先用物理技。\n"
+            "6. 短战 vs 长战取舍：1-2 回合能速杀的低威胁杂兵优先直伤爆发，不必浪费 AP 挂燃烧/毒等慢速 DOT；3 回合以上的精英/魔人/Boss 战则应重视破防、减攻、异常状态（毒/燃/休克/封印）与护盾支援。\n"
+            "7. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能、种族与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。"
         )

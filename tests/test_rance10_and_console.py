@@ -386,7 +386,7 @@ def test_rance10_tsv_r10_bridge_gbk_roundtrip_with_bonuses_buffs_and_actions(tmp
     assert state.resources["AP"] == 4 and state.resources["combo"] == 1
     assert state.allies[0].hp == 4200 and "部队防御(1T):物理伤害减少30%" in state.allies[0].buffs
     assert state.enemies[0].name == "魔物将军" and "[异常]毒(2T)" in state.enemies[0].buffs
-    assert "弱点:魔法" in (state.enemies[0].intent or "")
+    assert "弱点:冰属性(+100%伤害)" in (state.enemies[0].intent or "")
     assert "重斩" in (state.enemies[0].intent or "")
     assert "全面强化" in state.extra_context
     assert "经验加成" in state.extra_context
@@ -483,3 +483,57 @@ def test_smart_review_skips_easy_mob_and_grounds_no_usable_attack_in_transcript(
     assert engine.step() is not None
     rev = engine.generate_battle_review("victory")
     assert rev is not None and len(stub_llm.review_calls) == 1
+
+
+def test_rance10_extended_multipliers_elements_weakness_and_race_effectiveness(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    # Enemy: 魔人, weak to 炎 (1), show_wp=1, 物防%=20, 魔防%=0; Ally: 物攻%=20, 魔攻%=10, combo=2 (+20%)
+    tsv = "\n".join(
+        [
+            "HEADER\t12\t3\t1\t5\t8\t3\t2\t6\t15\t4",
+            "ALLY\t6000\t8000\t1500\t20\t10\t10\t10\t0\t0\t0\t0\t0\t0",
+            "ENEMY\t魔人凯布利斯\t50000\t60000\t1200\t20\t0\t0\t20\t1\t1\t魔人",
+            # Physical melee skill (proc=2, is_atk=1), card_elem=1(炎 -> weak point match!), ratio=2.00, race_match=1, heal=0, sk_elem=0
+            "SKILL\t0\t0\t兰斯\t1000\t101\t兰斯斩\t2\t1\t1\t100\t0\t0\t强力斩击\t1\t2\t1\t2.00\t1\t0\t0",
+            # Magic skill (proc=4, is_atk=1), card_elem=0(无), sk_elem=1(炎 -> composite weak point match!), ratio=1.50, race_match=0
+            "SKILL\t1\t0\t希露\t800\t201\t烈焰魔法\t1\t1\t1\t100\t0\t0\t火焰魔法\t0\t4\t1\t1.50\t0\t0\t1",
+            # Heal skill (proc=1, is_atk=0), heal_pct=30
+            "SKILL\t1\t1\t希露\t800\t202\t治愈术\t1\t1\t1\t100\t0\t0\t回复我方HP\t2\t1\t0\t1.00\t0\t30\t0",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    state = adapter.read_state()
+
+    assert "种族:魔人" in (state.enemies[0].intent or "")
+    assert "弱点:炎属性(+100%伤害)" in (state.enemies[0].intent or "")
+
+    a0 = state.get_action("p0_s0")
+    assert a0 is not None
+    assert a0.category == "attack"
+    assert "物理(近)" in a0.description
+    assert "倍率=2.00x" in a0.description
+    assert "属性=炎" in a0.description
+    assert "★克制弱点(+100%)" in a0.description
+    assert "★种族特攻(+100%)" in a0.description
+    assert "预估单段伤≈" in a0.description
+    # Expected: 1000 * 2.0 * 1.2(patk) * 0.8(pdef) * (1 + 1.0 wp + 1.0 race + 0.2 combo) = 1920 * 3.2 = 6144
+    assert a0.extra["est_damage"] == 6144
+
+    a1 = state.get_action("p1_s0")
+    assert a1 is not None
+    assert a1.category == "magic"
+    assert "魔法" in a1.description
+    assert "倍率=1.50x" in a1.description
+    assert "★克制弱点(+100%)" in a1.description
+    assert a1.extra["weak_point_match"] is True
+    # Expected: 800 * 1.5 * 1.1(matk) * 1.0(mdef) * (1 + 1.0 wp + 0.2 combo) = 1320 * 2.2 = 2904
+    assert a1.extra["est_damage"] == 2904
+
+    a2 = state.get_action("p1_s1")
+    assert a2 is not None
+    assert a2.category == "heal"
+    assert "回复=30%最大HP(≈2400)" in a2.description

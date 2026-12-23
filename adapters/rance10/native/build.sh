@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if command -v i686-w64-mingw32-gcc >/dev/null 2>&1; then
-    i686-w64-mingw32-gcc -shared -O2 -Wall -Wextra \
+    i686-w64-mingw32-gcc -std=c99 -shared -O2 -Wall -Wextra \
         AutoRPG_R10.c AutoRPG_R10.def \
         -static-libgcc \
         -Wl,--enable-stdcall-fixup \

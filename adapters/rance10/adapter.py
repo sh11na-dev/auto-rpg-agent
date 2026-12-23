@@ -1,15 +1,330 @@
-"""Rance 10 adapter built on top of FileBridgeAdapter + AutoRPG_R10.dll HLL bridge."""
+"""Rance 10 adapter supporting both native AIN TSV bridge (`state.r10`/`command.r10`)
+and JSON bridge (`state.json`/`command.json` via AutoRPG_R10.dll).
+"""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from adapters.bridge.adapter import FileBridgeAdapter
+from core.protocol import ActionCommand, AvailableAction, BattleState, Entity
+
+_COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
+_SKILL_ID_RE = re.compile(r"^p(\d+)_s(\d+)$")
+
+_WEAK_POINT_NAMES = {
+    0: "无",
+    1: "物理",
+    2: "魔法",
+    3: "火",
+    4: "冰",
+    5: "雷",
+    6: "光",
+    7: "暗",
+    8: "异常/特殊",
+}
+
+
+def _strip_r10_tags(text: str) -> str:
+    return _COLOR_TAG_RE.sub("", text).strip()
+
+
+def _decode_r10_bytes(raw: bytes) -> str:
+    for enc in ("utf-8", "gbk", "cp932"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("gbk", errors="replace")
+
+
+def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/state.r10` emitted by the Rance10.ain battle hook."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+
+    first = lines[0].split("\t")
+    if first[0] == "IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        in_battle = (
+            int(first[2]) != 0
+            if len(first) > 2 and first[2].lstrip("-").isdigit()
+            else False
+        )
+        return {
+            "seq": seq,
+            "awaiting_input": False,
+            "in_battle_animation": in_battle,
+            "engine": "rance10_ain",
+        }
+
+    if first[0] != "HEADER" or len(first) < 8:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    seq = _i(first[1])
+    turn = max(1, _i(first[2], 1))
+    is_boss = _i(first[3]) != 0
+    ap = _i(first[4])
+    max_ap = _i(first[5])
+    recover_ap = _i(first[6])
+    combo = _i(first[7])
+    enemy_grade = _i(first[8]) if len(first) > 8 else 0
+    party_rank = _i(first[9]) if len(first) > 9 else 0
+    item_star = _i(first[10]) if len(first) > 10 else 0
+
+    ally_hp, ally_max_hp = 1, 1
+    ally_stats: List[str] = []
+    enemy_name = "敌方单位"
+    enemy_hp, enemy_max_hp = 1, 1
+    enemy_stats: List[str] = []
+    weak_point_str = ""
+    enemy_acts: List[str] = []
+    ally_buffs: List[str] = []
+    enemy_buffs: List[str] = []
+    party_bonuses: List[str] = []
+    cp_bonuses: List[str] = []
+    passive_skills: List[str] = []
+    actions: List[AvailableAction] = []
+    recent_events: List[str] = []
+
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        tag = parts[0]
+        if tag == "ALLY" and len(parts) >= 3:
+            ally_hp = _i(parts[1])
+            ally_max_hp = max(1, _i(parts[2], 1))
+            if len(parts) >= 14:
+                stat_pairs = [
+                    ("ATK", _i(parts[3])),
+                    ("物攻%", _i(parts[4])),
+                    ("魔攻%", _i(parts[5])),
+                    ("物防%", _i(parts[6])),
+                    ("魔防%", _i(parts[7])),
+                    ("回避%", _i(parts[8])),
+                    ("异常耐性%", _i(parts[9])),
+                    ("暴击%", _i(parts[10])),
+                    ("连击%", _i(parts[11])),
+                    ("自动回复%", _i(parts[12])),
+                    ("命中+", _i(parts[13])),
+                ]
+                ally_stats = [f"{k}={v}" for k, v in stat_pairs if v != 0]
+        elif tag == "ENEMY" and len(parts) >= 4:
+            enemy_name = _strip_r10_tags(parts[1]) or "敌方单位"
+            enemy_hp = _i(parts[2])
+            enemy_max_hp = max(1, _i(parts[3], 1))
+            if len(parts) >= 9:
+                e_pairs = [
+                    ("ATK", _i(parts[4])),
+                    ("物防%", _i(parts[5])),
+                    ("魔防%", _i(parts[6])),
+                    ("回避%", _i(parts[7])),
+                    ("异常耐性%", _i(parts[8])),
+                ]
+                enemy_stats = [f"{k}={v}" for k, v in e_pairs if v != 0]
+            if len(parts) >= 11:
+                wp = _i(parts[9])
+                show_wp = _i(parts[10]) != 0
+                if wp > 0 and show_wp:
+                    weak_point_str = f"弱点:{_WEAK_POINT_NAMES.get(wp, str(wp))}"
+        elif tag == "ENEMY_ACT" and len(parts) >= 5:
+            avail = _i(parts[1]) != 0
+            sname = _strip_r10_tags(parts[3])
+            sdesc = _strip_r10_tags(parts[4])
+            if sname:
+                status_tag = "" if avail else "[已封/失效]"
+                item = f"{status_tag}{sname}" + (f"({sdesc[:48]})" if sdesc else "")
+                enemy_acts.append(item)
+        elif tag == "BUFF" and len(parts) >= 5:
+            side = _i(parts[1])
+            bname = _strip_r10_tags(parts[2])
+            rounds = _i(parts[3])
+            bdesc = _strip_r10_tags(parts[4])
+            label = bname or bdesc[:20] or "支援效果"
+            if rounds > 0:
+                label = f"{label}({rounds}T)"
+            if bdesc and bdesc != bname:
+                label = f"{label}:{bdesc[:40]}"
+            if side == 0:
+                ally_buffs.append(label)
+            else:
+                enemy_buffs.append(label)
+        elif tag == "DEBUFF" and len(parts) >= 4:
+            side = _i(parts[1])
+            dname = _strip_r10_tags(parts[2]) or "异常"
+            rounds = _i(parts[3])
+            label = f"[异常]{dname}({rounds}T)" if rounds > 0 else f"[异常]{dname}"
+            if side == 0:
+                ally_buffs.append(label)
+            else:
+                enemy_buffs.append(label)
+        elif tag == "BONUS" and len(parts) >= 4:
+            bname = _strip_r10_tags(parts[1])
+            bval = _i(parts[2])
+            bdesc = _strip_r10_tags(parts[3])
+            if bname:
+                party_bonuses.append(f"{bname}({bdesc or bval})")
+        elif tag == "CP_BONUS" and len(parts) >= 4:
+            bname = _strip_r10_tags(parts[1])
+            bval = _i(parts[2])
+            bdesc = _strip_r10_tags(parts[3])
+            if bname:
+                cp_bonuses.append(f"{bname}({bdesc or bval})")
+        elif tag == "SKILL" and len(parts) >= 14:
+            p_idx = _i(parts[1])
+            s_idx = _i(parts[2])
+            card_name = _strip_r10_tags(parts[3]) or f"编队{p_idx + 1}"
+            card_atk = _i(parts[4])
+            sk_id = _i(parts[5])
+            sk_name = _strip_r10_tags(parts[6]) or f"技能{sk_id}"
+            ap_cost = _i(parts[7])
+            usable = _i(parts[8]) != 0
+            sk_kind = _i(parts[9])  # 1=Action, 10=Auto, 20=Continual, 30=Status
+            per_skill = _i(parts[10])
+            is_special = _i(parts[11]) != 0
+            is_used = _i(parts[12]) != 0
+            sk_desc = _strip_r10_tags(parts[13])
+
+            if sk_kind == 1:
+                extra_desc_parts = []
+                if sk_desc:
+                    extra_desc_parts.append(sk_desc)
+                extra_desc_parts.append(f"ATK={card_atk}")
+                if per_skill and per_skill != 100:
+                    extra_desc_parts.append(f"发动率{per_skill}%")
+                if is_special:
+                    extra_desc_parts.append("必杀/特殊")
+                if is_used:
+                    extra_desc_parts.append("本回合已使用")
+                cat = "buff"
+                if any(k in sk_desc or k in sk_name for k in ("攻击", "伤害", "倍", "斩", "魔法", "矢", "炮", "破", "突")):
+                    cat = "attack"
+                elif any(k in sk_desc or k in sk_name for k in ("回复", "治疗", "治愈", "HP")):
+                    cat = "heal"
+                elif any(k in sk_desc or k in sk_name for k in ("防御", "护盾", "障壁", "减伤")):
+                    cat = "defend"
+                actions.append(
+                    AvailableAction(
+                        action_id=f"p{p_idx}_s{s_idx}",
+                        name=f"{card_name}·{sk_name}",
+                        category=cat,
+                        cost={"AP": ap_cost},
+                        remaining_uses=0 if is_used else None,
+                        usable=usable,
+                        description=" | ".join(extra_desc_parts),
+                        valid_targets=[],
+                        extra={"party_index": p_idx, "skill_index": s_idx, "skill_id": sk_id},
+                    )
+                )
+            else:
+                kind_label = {10: "自动", 20: "持续", 30: "被动"}.get(sk_kind, "支援")
+                passive_skills.append(
+                    f"{card_name}·{sk_name}[{kind_label}]" + (f":{sk_desc[:40]}" if sk_desc else "")
+                )
+        elif tag == "LOG" and len(parts) >= 2:
+            line_txt = _strip_r10_tags(parts[1])
+            if line_txt:
+                recent_events.append(line_txt)
+
+    # Always expose native Defence (1 AP) & End Turn
+    actions.append(
+        AvailableAction(
+            action_id="defence",
+            name="全军防御",
+            category="defend",
+            cost={"AP": 1},
+            usable=(ap > 0),
+            description="消耗 1 AP 发动防御支援状态，降低敌方本回合伤害。",
+            valid_targets=[],
+        )
+    )
+    actions.append(
+        AvailableAction(
+            action_id="end_turn",
+            name="结束回合",
+            category="end_turn",
+            cost={},
+            usable=True,
+            description="结束我方行动并进入敌方回合（未消耗 AP 可按规则保留/下回合恢复）。",
+            valid_targets=[],
+        )
+    )
+
+    intent_parts = []
+    if weak_point_str:
+        intent_parts.append(weak_point_str)
+    if enemy_acts:
+        intent_parts.append("预定行动: " + " / ".join(enemy_acts))
+    intent_text = " | ".join(intent_parts) if intent_parts else None
+
+    ctx_parts = []
+    if party_rank or item_star or enemy_grade:
+        ctx_parts.append(f"部队等级={party_rank}, 装备星级={item_star}, 敌方阶位={enemy_grade}")
+    if ally_stats:
+        ctx_parts.append("我方实战面板: " + ", ".join(ally_stats))
+    if enemy_stats:
+        ctx_parts.append("敌方面板: " + ", ".join(enemy_stats))
+    if party_bonuses:
+        ctx_parts.append("全局部队加成: " + "; ".join(party_bonuses))
+    if cp_bonuses:
+        ctx_parts.append("周目CP加成: " + "; ".join(cp_bonuses))
+    if passive_skills:
+        ctx_parts.append("我方支援/被动技能: " + "; ".join(passive_skills[:14]))
+
+    battle_state = BattleState(
+        battle_id=f"r10_{enemy_name}",
+        turn=turn,
+        is_boss_battle=is_boss,
+        resources={"AP": ap, "max_AP": max_ap, "AP_recover": recover_ap, "combo": combo},
+        allies=[
+            Entity(
+                id="ally_party",
+                name="兰斯军团",
+                side="ally",
+                hp=ally_hp,
+                max_hp=ally_max_hp,
+                shield=0,
+                buffs=ally_buffs,
+            )
+        ],
+        enemies=[
+            Entity(
+                id="enemy_0",
+                name=enemy_name,
+                side="enemy",
+                hp=enemy_hp,
+                max_hp=enemy_max_hp,
+                shield=0,
+                buffs=enemy_buffs,
+                intent=intent_text,
+            )
+        ],
+        available_actions=actions,
+        recent_events=recent_events[-12:],
+        extra_context="\n".join(ctx_parts),
+    )
+
+    return {
+        "seq": seq,
+        "awaiting_input": True,
+        "engine": "rance10_ain",
+        "state": battle_state.model_dump(),
+    }
 
 
 class Rance10BridgeAdapter(FileBridgeAdapter):
-    """Connects AutoRPG-Agent to a live Rance 10 instance running AutoRPG_R10.dll."""
+    """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
     name = "rance10"
 
@@ -26,6 +341,90 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
             resolved_bridge = Path(".autorpg_bridge")
         self.game_dir = Path(game_dir) if game_dir is not None else None
         super().__init__(bridge_dir=resolved_bridge)
+        self.r10_state_path = self.bridge_dir / "state.r10"
+        self.r10_command_path = self.bridge_dir / "command.r10"
+        self._active_mode: str = "json"
+        self._in_battle_animation: bool = False
+
+    def is_awaiting_animation(self) -> bool:
+        """True while Rance 10 is still inside SceneBattle playing an action/enemy animation."""
+        loaded = self._load_envelope()
+        if loaded is None:
+            return False
+        _, payload = loaded
+        return bool(payload.get("in_battle_animation", False))
+
+    def _load_envelope(self) -> Optional[tuple[str, Dict[str, Any]]]:
+        """Prefer native AIN `state.r10` when present/newer, falling back to `state.json`."""
+        if not self._attached:
+            return None
+
+        use_r10 = False
+        if self.r10_state_path.exists():
+            if not self.state_path.exists():
+                use_r10 = True
+            else:
+                try:
+                    use_r10 = self.r10_state_path.stat().st_mtime >= self.state_path.stat().st_mtime
+                except OSError:
+                    use_r10 = True
+
+        if use_r10:
+            try:
+                raw = self.r10_state_path.read_bytes()
+                if not raw.strip():
+                    return None
+                parsed = parse_r10_tsv_snapshot(_decode_r10_bytes(raw))
+                if parsed is None:
+                    return None
+                self._active_mode = "r10"
+                return f"r10_seq:{parsed['seq']}", parsed
+            except OSError:
+                return None
+
+        if not self.state_path.exists():
+            return None
+        try:
+            raw_bytes = self.state_path.read_bytes()
+            if not raw_bytes.strip():
+                return None
+            payload = json.loads(_decode_r10_bytes(raw_bytes))
+        except (OSError, json.JSONDecodeError):
+            return None
+
+        if not isinstance(payload, dict):
+            return None
+        self._active_mode = "json"
+        if "seq" in payload:
+            key = f"seq:{payload['seq']}"
+        else:
+            key = f"sha:{hashlib.sha256(raw_bytes).hexdigest()}"
+        return key, payload
+
+    def execute(self, cmd: ActionCommand) -> bool:
+        if not self._attached:
+            return False
+
+        if self._active_mode == "r10":
+            seq_val = int(self._current_seq) if self._current_seq is not None else 0
+            if cmd.action_id == "end_turn":
+                kind, p_idx, s_idx = 2, -1, -1
+            elif cmd.action_id == "defence":
+                kind, p_idx, s_idx = 3, -1, -1
+            else:
+                m = _SKILL_ID_RE.match(cmd.action_id)
+                if not m:
+                    return False
+                kind, p_idx, s_idx = 1, int(m.group(1)), int(m.group(2))
+
+            payload = f"{seq_val}\n{kind}\n{p_idx}\n{s_idx}\n"
+            tmp_path = self.r10_command_path.with_suffix(".tmp")
+            tmp_path.write_text(payload, encoding="ascii")
+            os.replace(tmp_path, self.r10_command_path)
+            self._last_answered_key = self._current_key
+            return True
+
+        return super().execute(cmd)
 
     def supports_turn_plan(self) -> bool:
         """Rance 10 supports multi-action AP turns, so Turn Plan batching saves significant tokens."""
@@ -36,7 +435,7 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         if override:
             return override
         return (
-            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗。"
-            "优先关注当前 AP/最大 AP、0费连击技能、敌方护盾/异常抗性/倒计时意图、以及全局部队等级与加成效果；"
-            "合理分配输出、破盾、异常与支援，无高收益动作或 AP 不足时选择 end_turn 结束回合。"
+            "当前游戏为《兰斯10》（Rance 10）回合制卡牌战斗（单敌对阵我方共享 HP 部队）。"
+            "优先关注当前 AP/每回合恢复 AP、0费连击技能衔接、敌方弱点/护盾/支援效果/异常耐性与预定行动、"
+            "以及全局部队等级加成与支援被动；高威胁回合可用 defence(1 AP) 减伤，无高收益动作或 AP 不足时选择 end_turn 结束回合。"
         )

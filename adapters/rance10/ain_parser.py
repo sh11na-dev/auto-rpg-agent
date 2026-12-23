@@ -350,26 +350,34 @@ def _find_known_sections(plain: bytes) -> Dict[str, Tuple[int, int]]:
                 nr_cases = r.i32()
                 r.pos += nr_cases * 8
         elif tag == "DELG":
-            nr_delg = r.i32()
-            for _ in range(nr_delg):
-                r.cstr_bytes()
-                r.read_type(version) if version >= 11 else (r.i32(), r.i32())
-                r.i32()  # nr_args
-                nr_vars = r.i32()
-                r.read_variables(nr_vars, version, is_global=False)
+            delg_sz = r.u32()
+            # In AIN v6+, DELG stores its section byte length (including the 4-byte size field itself)
+            if delg_sz >= 4 and start + 4 + delg_sz <= r.size:
+                r.pos = start + 4 + delg_sz
+            else:
+                nr_delg = delg_sz
+                for _ in range(nr_delg):
+                    r.cstr_bytes()
+                    r.read_type(version) if version >= 11 else (r.i32(), r.i32())
+                    r.i32()  # nr_args
+                    nr_vars = r.i32()
+                    r.read_variables(nr_vars, version, is_global=False)
         elif tag == "ENUM":
             nr_enums = r.i32()
             for _ in range(nr_enums):
                 r.cstr_bytes()
         elif tag == "FNCT":
-            r.u32()  # size
-            nr_ft = r.i32()
-            for _ in range(nr_ft):
-                r.cstr_bytes()
-                r.read_type(version) if version >= 11 else (r.i32(), r.i32())
-                r.i32()
-                nr_vars = r.i32()
-                r.read_variables(nr_vars, version, is_global=False)
+            fnct_sz = r.u32()
+            if fnct_sz >= 4 and start + 4 + fnct_sz <= r.size:
+                r.pos = start + 4 + fnct_sz
+            else:
+                nr_ft = fnct_sz
+                for _ in range(nr_ft):
+                    r.cstr_bytes()
+                    r.read_type(version) if version >= 11 else (r.i32(), r.i32())
+                    r.i32()
+                    nr_vars = r.i32()
+                    r.read_variables(nr_vars, version, is_global=False)
         else:
             # Stop gracefully if an unknown trailing section appears
             break

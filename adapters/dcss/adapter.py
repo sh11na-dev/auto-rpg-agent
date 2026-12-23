@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # Windows has no POSIX PTY/termios
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
 import os
-import pty
 import select
 import shutil
 import signal
 import struct
 import tempfile
-import termios
 import time
 from pathlib import Path
 from typing import List, Optional

@@ -669,6 +669,20 @@ class BattleEngine:
             if max_steps is not None and len(results) >= max_steps:
                 break
 
+            in_battle = self.adapter.is_in_battle()
+            if not in_battle:
+                animating = bool(getattr(self.adapter, "is_awaiting_animation", lambda: False)())
+                if active_battle_had_steps and not animating and self.config.enable_post_battle_review:
+                    outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
+                    self.generate_battle_review(outcome=outcome)
+                    active_battle_had_steps = False
+                elif not animating:
+                    active_battle_had_steps = False
+                if not wait_when_idle:
+                    break
+                sleep_fn(self.config.poll_interval_seconds)
+                continue
+
             allow_step = True
             with self._lock:
                 if self._paused:
@@ -679,16 +693,13 @@ class BattleEngine:
                         allow_step = False
 
             if not allow_step:
-                if not wait_when_idle:
-                    break
-                sleep_fn(self.config.poll_interval_seconds)
-                continue
-
-            if not self.adapter.is_in_battle():
-                if active_battle_had_steps and self.config.enable_post_battle_review:
-                    outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
-                    self.generate_battle_review(outcome=outcome)
-                active_battle_had_steps = False
+                # Keep live HUD updated with current state while paused in battle
+                try:
+                    preview = self.adapter.read_state()
+                    with self._lock:
+                        self._last_enriched_state = preview
+                except Exception:
+                    pass
                 if not wait_when_idle:
                     break
                 sleep_fn(self.config.poll_interval_seconds)

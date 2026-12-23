@@ -127,6 +127,7 @@ static struct {
     int cmd_action_id;
     int cmd_target_idx;
     int cmd_seq;
+    int source_codepage; /* 0=auto (UTF-8 else CP936), 936=GBK, 932=Shift-JIS, 65001=UTF-8 */
 } g_state;
 
 static void ensure_initialized(void) {
@@ -174,11 +175,46 @@ static void remove_file_safe(const char *path) {
 #endif
 }
 
-/* Write a string safely as JSON; non-ASCII bytes are emitted verbatim if valid UTF-8,
- * or hex-escaped as \u00XX fallback only for control chars. */
-static void fput_json_str(FILE *fp, const char *s) {
+/* Strict UTF-8 validation (returns 1 if valid UTF-8, 0 otherwise). */
+static int is_valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        unsigned char c = *p;
+        if (c < 0x80) {
+            p += 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            if (c < 0xC2 || (p[1] & 0xC0) != 0x80) return 0;
+            p += 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            if ((p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80) return 0;
+            if (c == 0xE0 && p[1] < 0xA0) return 0;
+            if (c == 0xED && p[1] >= 0xA0) return 0;
+            p += 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            if (c > 0xF4 || (p[1] & 0xC0) != 0x80 || (p[2] & 0xC0) != 0x80 || (p[3] & 0xC0) != 0x80) return 0;
+            if (c == 0xF0 && p[1] < 0x90) return 0;
+            if (c == 0xF4 && p[1] >= 0x90) return 0;
+            p += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int has_non_ascii(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p >= 0x80) return 1;
+        p++;
+    }
+    return 0;
+}
+
+static void fput_json_utf8_raw(FILE *fp, const char *s) {
+    const unsigned char *p;
     fputc('"', fp);
-    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    for (p = (const unsigned char *)s; *p; ++p) {
         unsigned char c = *p;
         if (c == '"') {
             fputs("\\\"", fp);
@@ -197,6 +233,45 @@ static void fput_json_str(FILE *fp, const char *s) {
         }
     }
     fputc('"', fp);
+}
+
+/* Write a string safely as UTF-8 JSON, transcoding GBK (CP936) / Shift-JIS (CP932) -> UTF-8 on Windows. */
+static void fput_json_str(FILE *fp, const char *s) {
+#ifdef _WIN32
+    if (has_non_ascii(s)) {
+        UINT cp = 0;
+        if (g_state.source_codepage > 0 && g_state.source_codepage != 65001) {
+            cp = (UINT)g_state.source_codepage;
+        } else if (g_state.source_codepage == 0 && !is_valid_utf8(s)) {
+            cp = 936; /* Default fallback for Chinese Rance 10 (GBK / CP936) */
+        }
+        if (cp != 0) {
+            int wlen = MultiByteToWideChar(cp, 0, s, -1, NULL, 0);
+            if (wlen > 0) {
+                wchar_t *wbuf = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+                if (wbuf) {
+                    if (MultiByteToWideChar(cp, 0, s, -1, wbuf, wlen) > 0) {
+                        int u8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, NULL, 0, NULL, NULL);
+                        if (u8len > 0) {
+                            char *u8buf = (char *)malloc((size_t)u8len);
+                            if (u8buf) {
+                                if (WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8buf, u8len, NULL, NULL) > 0) {
+                                    fput_json_utf8_raw(fp, u8buf);
+                                    free(u8buf);
+                                    free(wbuf);
+                                    return;
+                                }
+                                free(u8buf);
+                            }
+                        }
+                    }
+                    free(wbuf);
+                }
+            }
+        }
+    }
+#endif
+    fput_json_utf8_raw(fp, s);
 }
 
 /* Simple integer extractor for flat JSON keys like `"seq": 3` or `"action_id": "skill_12"`. */
@@ -264,6 +339,11 @@ AUTORPG_EXPORT int AUTORPG_CALL IsEnabled(void) {
     g_state.f8_was_down = is_down;
 #endif
     return g_state.enabled;
+}
+
+AUTORPG_EXPORT int AUTORPG_CALL SetCodePage(int codepage) {
+    g_state.source_codepage = codepage;
+    return g_state.source_codepage;
 }
 
 AUTORPG_EXPORT int AUTORPG_CALL PushTextByte(int channel, int byte_val) {

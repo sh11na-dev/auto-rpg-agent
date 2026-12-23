@@ -125,8 +125,18 @@
     function writeJsonAtomic(targetPath, tmpPath, obj) {
         if (isNwjs) {
             ensureBridgeDir();
-            fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), "utf8");
-            fs.renameSync(tmpPath, targetPath);
+            var data = JSON.stringify(obj, null, 2);
+            fs.writeFileSync(tmpPath, data, "utf8");
+            try {
+                fs.renameSync(tmpPath, targetPath);
+            } catch (err) {
+                if (err && (err.code === "EPERM" || err.code === "EBUSY")) {
+                    fs.writeFileSync(targetPath, data, "utf8");
+                    try { fs.unlinkSync(tmpPath); } catch (_) {}
+                } else {
+                    throw err;
+                }
+            }
         } else if (useHttpBridge) {
             fetch(STATE_PATH, {
                 method: "POST",

@@ -21,3 +21,4 @@ EXPORTS
     GetCommandAction
     GetCommandTarget
     AckCommand
+    SetCodePage

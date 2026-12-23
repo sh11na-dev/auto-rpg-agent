@@ -116,7 +116,7 @@ def test_ain_v12_parser_inspector_and_safe_install_restore(tmp_path: Path):
 
     patched = parse_ain(ain_path, encoding="gbk")
     assert [lib.name for lib in patched.hll_libraries] == ["SystemService", "AutoRPG_R10"]
-    assert len(patched.hll_libraries[1].functions) == 21
+    assert len(patched.hll_libraries[1].functions) == 22
 
     # 4. Uninstall restores Rance10.ain byte-for-byte
     un = uninstall_rance10_bridge(game_dir)
@@ -128,19 +128,23 @@ def test_ain_v12_parser_inspector_and_safe_install_restore(tmp_path: Path):
 
 @pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not installed")
 def test_native_c_hll_bridge_roundtrip_with_troop_bonuses_and_buffs(tmp_path: Path):
-    c_src = Path(__file__).resolve().parents[1] / "adapters" / "rance10" / "native" / "AutoRPG_R10.c"
-    so_path = tmp_path / "libAutoRPG_R10.so"
-    subprocess.run(
-        ["gcc", "-shared", "-fPIC", "-O2", str(c_src), "-o", str(so_path)],
-        check=True,
-    )
+    import sys
 
-    lib = ctypes.CDLL(str(so_path))
+    c_src = Path(__file__).resolve().parents[1] / "adapters" / "rance10" / "native" / "AutoRPG_R10.c"
+    if sys.platform == "win32":
+        lib_path = tmp_path / "AutoRPG_R10_test.dll"
+        cmd = ["gcc", "-std=c99", "-shared", "-O2", str(c_src), "-o", str(lib_path)]
+    else:
+        lib_path = tmp_path / "libAutoRPG_R10.so"
+        cmd = ["gcc", "-std=c99", "-shared", "-fPIC", "-O2", str(c_src), "-o", str(lib_path)]
+    subprocess.run(cmd, check=True)
+
+    lib = ctypes.CDLL(str(lib_path))
     assert lib.BridgeVersion() == 100
 
-    def push_text(channel: int, text: str) -> None:
+    def push_text(channel: int, text: str, encoding: str = "utf-8") -> None:
         lib.PushTextByte(channel, 0)
-        for b in text.encode("utf-8"):
+        for b in text.encode(encoding):
             lib.PushTextByte(channel, b)
 
     bridge_dir = tmp_path / ".autorpg_bridge"
@@ -204,6 +208,26 @@ def test_native_c_hll_bridge_roundtrip_with_troop_bonuses_and_buffs(tmp_path: Pa
     assert lib.GetCommandTarget() == 0
     assert lib.AckCommand() == 1
     assert adapter.is_in_battle() is False
+
+    # Verify GBK (CP936) -> UTF-8 transcoding on Windows (including 2-byte GBK '人' that collides with UTF-8)
+    if sys.platform == "win32":
+        assert lib.SetCodePage(936) == 936
+        seq2 = lib.BeginState(43, 1, 0)
+        assert seq2 == 2
+        lib.SetResources(3, 8, 0, 0)
+        push_text(0, "兰斯军团", encoding="gbk")
+        lib.AddAlly(0, 1000, 1000, 0)
+        push_text(0, "人", encoding="gbk")
+        lib.AddEnemy(0, 500, 500, 0)
+        push_text(1, "兰斯攻击", encoding="gbk")
+        push_text(2, "普通物理攻击", encoding="gbk")
+        lib.AddAction(0, 1, -1, 1, 0)
+        assert lib.CommitState() == 2
+        raw_utf8 = (bridge_dir / "state.json").read_bytes().decode("utf-8")
+        assert '"人"' in raw_utf8 and '"兰斯攻击"' in raw_utf8
+        state2 = adapter.read_state()
+        assert state2.enemies[0].name == "人"
+        assert state2.available_actions[0].name == "兰斯攻击"
 
 
 class _StubReviewLLM:
@@ -330,3 +354,48 @@ def test_commentary_prompt_injection_and_overlay_formatting():
     )
     assert header == "T4 · 兰斯·鬼畜攻击 → enemy_0"
     assert "破盾" in body
+
+
+def test_rance10_tsv_r10_bridge_gbk_roundtrip_with_bonuses_buffs_and_actions(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    tsv = "\n".join(
+        [
+            "HEADER\t7\t2\t0\t4\t8\t3\t1\t5\t12\t3",
+            "ALLY\t4200\t5000\t1250\t120\t100\t25\t10\t5\t30\t15\t10\t5\t0",
+            "ENEMY\t{255,80,80}魔物将军{}\t9800\t12000\t600\t20\t0\t0\t10\t2\t1",
+            "ENEMY_ACT\t1\t501\t重斩\t造成高额物理伤害",
+            "BUFF\t0\t部队防御\t1\t物理伤害减少30%",
+            "DEBUFF\t1\t毒\t2",
+            "BONUS\t全面强化\t20\t＋20％",
+            "CP_BONUS\t经验加成\t50\t＋50％",
+            "SKILL\t0\t0\t兰斯\t480\t101\t兰斯攻击\t1\t1\t1\t100\t0\t0\t造成1.5倍物理攻击",
+            "SKILL\t0\t1\t兰斯\t480\t102\t鬼畜被动\t0\t0\t20\t100\t0\t0\t全队攻击+10%",
+            "LOG\t{255,80,80}兰斯{}发动了兰斯攻击！",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    assert adapter.is_in_battle() is True
+    state = adapter.read_state()
+    assert state.turn == 2
+    assert state.is_boss_battle is False
+    assert state.resources["AP"] == 4 and state.resources["combo"] == 1
+    assert state.allies[0].hp == 4200 and "部队防御(1T):物理伤害减少30%" in state.allies[0].buffs
+    assert state.enemies[0].name == "魔物将军" and "[异常]毒(2T)" in state.enemies[0].buffs
+    assert "弱点:魔法" in (state.enemies[0].intent or "")
+    assert "重斩" in (state.enemies[0].intent or "")
+    assert "全面强化" in state.extra_context
+    assert "经验加成" in state.extra_context
+    assert "鬼畜被动[持续]" in state.extra_context
+    assert any(a.action_id == "p0_s0" and a.usable for a in state.available_actions)
+    assert any(a.action_id == "defence" and a.usable for a in state.available_actions)
+    assert any(a.action_id == "end_turn" and a.usable for a in state.available_actions)
+
+    assert adapter.execute(ActionCommand(reasoning="测试出牌", action_id="p0_s0")) is True
+    cmd_lines = (bridge_dir / "command.r10").read_text(encoding="ascii").splitlines()
+    assert cmd_lines == ["7", "1", "0", "0"]
+    assert adapter.is_in_battle() is False

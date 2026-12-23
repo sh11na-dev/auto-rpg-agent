@@ -22,6 +22,7 @@ from adapters.rance10.ain_parser import (
     decode_ain_bytes,
     encode_ain_bytes,
 )
+from adapters.rance10.ain_patcher import patch_rance10_battle_hooks
 
 HLL_LIBRARY_NAME = "AutoRPG_R10"
 DLL_FILENAME = "AutoRPG_R10.dll"
@@ -50,6 +51,7 @@ AUTORPG_R10_HLL_FUNCTIONS: List[AinHllFunction] = [
     AinHllFunction("GetCommandAction", AIN_INT, [], []),
     AinHllFunction("GetCommandTarget", AIN_INT, [], []),
     AinHllFunction("AckCommand", AIN_INT, [], []),
+    AinHllFunction("SetCodePage", AIN_INT, ["codepage"], [AIN_INT]),
 ]
 
 
@@ -84,8 +86,9 @@ def bundled_dll_path() -> Path:
 def install_rance10_bridge(
     game_dir: str | Path,
     register_hll: bool = True,
+    patch_battle_hooks: bool = True,
 ) -> Dict[str, Any]:
-    """Install AutoRPG_R10.dll into DLL/ and safely register HLL0 entry in Rance10.ain."""
+    """Install AutoRPG_R10.dll into DLL/ and safely patch Rance10.ain (with SHA-256 verified backup)."""
     layout = detect_rance10_layout(game_dir)
     src_dll = bundled_dll_path()
     if not src_dll.exists():
@@ -102,10 +105,21 @@ def install_rance10_bridge(
         shutil.copy2(layout.ain_path, backup_path)
 
     hll_index: Optional[int] = None
-    if register_hll:
+    hook_info: Optional[Dict[str, Any]] = None
+    if register_hll or patch_battle_hooks:
         raw = layout.ain_path.read_bytes()
         plain, was_ai2 = decode_ain_bytes(raw)
-        patched_plain, hll_index = append_hll_library(plain, HLL_LIBRARY_NAME, AUTORPG_R10_HLL_FUNCTIONS)
+        patched_plain = plain
+        if register_hll:
+            patched_plain, hll_index = append_hll_library(
+                patched_plain, HLL_LIBRARY_NAME, AUTORPG_R10_HLL_FUNCTIONS
+            )
+        if patch_battle_hooks:
+            try:
+                patched_plain, hook_info = patch_rance10_battle_hooks(patched_plain)
+            except ValueError as err:
+                # Synthetic minimal AIN fixtures (e.g. unit tests) lack full Rance 10 battle structs
+                hook_info = {"skipped": True, "reason": str(err)}
         if patched_plain != plain:
             out_bytes = encode_ain_bytes(patched_plain, compress_ai2=was_ai2)
             tmp_ain = layout.ain_path.with_suffix(".ain.tmp")
@@ -120,6 +134,7 @@ def install_rance10_bridge(
         "backup_file": str(backup_path),
         "backup_sha256": hashlib.sha256(backup_path.read_bytes()).hexdigest(),
         "hll_library_index": hll_index,
+        "battle_hooks": hook_info,
         "bridge_dir": str(layout.bridge_dir),
     }
 
@@ -153,14 +168,23 @@ def cli(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_in = sub.add_parser("install")
     p_in.add_argument("game_dir", help="Rance 10 game directory containing Rance10.ain")
-    p_in.add_argument("--dll-only", action="store_true", help="Copy DLL without patching Rance10.ain HLL0")
+    p_in.add_argument("--dll-only", action="store_true", help="Copy DLL without patching Rance10.ain")
+    p_in.add_argument(
+        "--register-hll",
+        action="store_true",
+        help="Also append AutoRPG_R10 entry to HLL0 (not needed for built-in TextFile/FileOperation battle hooks)",
+    )
 
     p_un = sub.add_parser("uninstall")
     p_un.add_argument("game_dir", help="Rance 10 game directory containing Rance10.ain")
 
     args = parser.parse_args(argv)
     if args.cmd == "install":
-        res = install_rance10_bridge(args.game_dir, register_hll=not args.dll_only)
+        res = install_rance10_bridge(
+            args.game_dir,
+            register_hll=bool(args.register_hll) and not args.dll_only,
+            patch_battle_hooks=not args.dll_only,
+        )
     else:
         res = uninstall_rance10_bridge(args.game_dir)
     print(json.dumps(res, ensure_ascii=False, indent=2))

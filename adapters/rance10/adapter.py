@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -797,9 +798,21 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_map_command_path = self.bridge_dir / "map_command.r10"
         self.r10_party_state_path = self.bridge_dir / "party_state.r10"
         self.r10_party_command_path = self.bridge_dir / "party_command.r10"
-        self._last_result_seq: Optional[int] = None
+        self._last_result_key: Optional[tuple[int, float]] = None
+        self._stale_result_cutoff: float = 0.0
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+
+    def attach(self) -> bool:
+        ok = super().attach()
+        if ok and self.r10_result_path.exists():
+            try:
+                mt = self.r10_result_path.stat().st_mtime
+                if (time.time() - mt) > 5.0:
+                    self._stale_result_cutoff = mt
+            except OSError:
+                pass
+        return ok
 
     def read_map_state(self) -> Optional[Dict[str, Any]]:
         """Read active SceneQuestMap route selection state if waiting for map input."""
@@ -859,6 +872,9 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         if not self._attached or not self.r10_result_path.exists():
             return None
         try:
+            mt = self.r10_result_path.stat().st_mtime
+            if mt <= self._stale_result_cutoff:
+                return None
             raw = self.r10_result_path.read_bytes()
             if not raw.strip():
                 return None
@@ -867,10 +883,10 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
             return None
         if not parsed:
             return None
-        seq = int(parsed.get("seq", 0))
-        if seq == self._last_result_seq:
+        key = (int(parsed.get("seq", 0)), mt)
+        if key == self._last_result_key:
             return None
-        self._last_result_seq = seq
+        self._last_result_key = key
         return parsed
 
     def detach(self) -> None:

@@ -124,6 +124,7 @@ class BattleEngine:
         self._last_handled_map_seq: Optional[int] = None
         self.last_party_advice: Optional[Dict[str, Any]] = None
         self._last_party_fingerprint: Optional[str] = None
+        self._last_party_handled_seq: Optional[int] = None
 
     @property
     def is_paused(self) -> bool:
@@ -211,9 +212,10 @@ class BattleEngine:
             if enabled:
                 # Allow re-evaluating & applying pending party/bonus recommendations immediately
                 self._last_party_fingerprint = None
+                self._last_party_handled_seq = None
 
     def poll_party_and_bonus(self) -> Optional[Dict[str, Any]]:
-        """Evaluate PartyBonus allocation & Party Formation on QuestMap (advises always, auto-applies only when enabled)."""
+        """Evaluate PartyBonus allocation & Party Formation on QuestMap (at most once per map node)."""
         read_map_fn = getattr(self.adapter, "read_map_state", None)
         read_party_fn = getattr(self.adapter, "read_party_state", None)
         if not callable(read_map_fn) or not callable(read_party_fn):
@@ -229,6 +231,11 @@ class BattleEngine:
         if int(party_snap.get("seq", -1)) != seq:
             return None
 
+        with self._lock:
+            # Never loop more than once on the same map node seq!
+            if seq == self._last_party_handled_seq:
+                return None
+
         avail_slots = int(party_snap.get("avail_slots", 0))
         bonus_avail_pts = int(party_snap.get("bonus_avail_pts", 0))
         bonuses = party_snap.get("bonuses") or []
@@ -241,29 +248,31 @@ class BattleEngine:
         active_bonus_idxs = tuple(b["index"] for b in bonuses if b.get("is_use"))
         cur_slot_ids = tuple(s.get("card_id", "") for s in slots)
         pool_ids = tuple(sorted(c["card_id"] for c in pool))
-        has_empty_slot = any(not s.get("card_id") for s in slots) and len(pool) > sum(
-            1 for s in slots if s.get("card_id")
-        )
+        deployed_orgs = {int(s["org_id"]) for s in slots if s.get("card_id")}
+        unused_orgs_in_pool = {int(c["org_id"]) for c in pool if int(c["org_id"]) not in deployed_orgs}
+        has_fillable_empty_slot = any(not s.get("card_id") for s in slots) and bool(unused_orgs_in_pool)
         fp = f"{avail_slots}|{bonus_avail_pts}|{active_bonus_idxs}|{tuple(adv_elems)}|{pool_ids}|{cur_slot_ids}"
 
         with self._lock:
             if fp == self._last_party_fingerprint:
+                self._last_party_handled_seq = seq
                 return None
             auto_party = bool(self.config.enable_auto_party) and (not self._paused)
             persistent_dir = self._persistent_directive
 
         # Only trigger LLM/advisor when there is a meaningful opportunity:
-        # unspent bonus points, empty party slot, or first time evaluating this quest/roster
-        if bonus_avail_pts <= 0 and not has_empty_slot and self._last_party_fingerprint is not None:
-            # Check if roster/quest changed since last evaluation
+        # unspent bonus points, fillable empty party slot, or quest/roster changed
+        if bonus_avail_pts <= 0 and not has_fillable_empty_slot and self._last_party_fingerprint is not None:
             prev_parts = self._last_party_fingerprint.split("|")
             if len(prev_parts) >= 5 and prev_parts[3] == str(tuple(adv_elems)) and prev_parts[4] == str(pool_ids):
                 with self._lock:
                     self._last_party_fingerprint = fp
+                    self._last_party_handled_seq = seq
                 return None
 
         with self._lock:
             self._last_party_fingerprint = fp
+            self._last_party_handled_seq = seq
 
         # Cap card pool cleanly per faction (deployed card + top 4 by star/ATK/HP) to keep prompts lean
         deployed_set = {s.get("card_id") for s in slots if s.get("card_id")}
@@ -285,8 +294,10 @@ class BattleEngine:
             )
             shortlisted.extend(clist_sorted[:4])
 
+        # In Rance 10, PartyBonus.IsEnable means "currently active (IsUse || IsFixed)", NOT "unlocked".
+        # All non-fixed entries in g_partyBonus are toggleable bonuses!
         valid_bonus_indices = [
-            int(b["index"]) for b in bonuses if b.get("is_enable") and not b.get("is_fixed")
+            int(b["index"]) for b in bonuses if not b.get("is_fixed")
         ]
         valid_card_ids = [c["card_id"] for c in shortlisted]
         card_by_id = {c["card_id"]: c for c in pool}
@@ -299,9 +310,9 @@ class BattleEngine:
         ]
         if persistent_dir:
             lines.append(f"玩家常驻指令: {persistent_dir}")
-        lines.append("全部部队加成:")
+        lines.append("全部可配置部队加成:")
         for b in bonuses:
-            st_lbl = "固定开启" if b.get("is_fixed") else ("已开" if b.get("is_use") else ("未开" if b.get("is_enable") else "未解锁"))
+            st_lbl = "固定开启" if b.get("is_fixed") else ("已开启" if b.get("is_use") else "未开启(消耗1点可开)")
             lines.append(f"  - idx={b['index']} | {b['name']} ({st_lbl}) | {b.get('desc') or b.get('value', '')}")
         lines.append("当前出战编队:")
         for s in slots:
@@ -346,10 +357,10 @@ class BattleEngine:
             except Exception as err:
                 reasoning = f"（编队/加成分析失败：{err}）"
         else:
-            # Offline heuristic fallback: spend available bonus points on enabled un-used bonuses & fill empty slots
+            # Offline heuristic fallback: spend available bonus points & fill empty slots
             if bonus_avail_pts > 0:
-                unused = [b for b in bonuses if b.get("is_enable") and not b.get("is_use") and not b.get("is_fixed")]
-                priority_kw = ("人数", "追击", "全灭", "攻击", "全面", "寻宝", "稀有")
+                unused = [b for b in bonuses if not b.get("is_use") and not b.get("is_fixed")]
+                priority_kw = ("领队格子", "人数", "穷追猛打", "追击", "ＡＰ恢复", "物理伤害", "魔法伤害", "ＨＰ增加", "全面", "稀有")
                 unused.sort(
                     key=lambda b: next(
                         (len(priority_kw) - i for i, kw in enumerate(priority_kw) if kw in b.get("name", "")),
@@ -358,7 +369,7 @@ class BattleEngine:
                     reverse=True,
                 )
                 en_bonuses = [int(b["index"]) for b in unused[:bonus_avail_pts]]
-            if has_empty_slot:
+            if has_fillable_empty_slot:
                 used_orgs = {int(s["org_id"]) for s in slots if s.get("card_id")}
                 desired_cards = [s["card_id"] for s in slots if s.get("card_id")]
                 for c in sorted(shortlisted, key=lambda x: (int(x["atk"]), int(x["hp"])), reverse=True):
@@ -386,18 +397,26 @@ class BattleEngine:
             if budget <= 0:
                 break
             b = bonus_by_idx.get(bi)
-            if b and b.get("is_enable") and not b.get("is_use") and not b.get("is_fixed"):
+            if b and not b.get("is_use") and not b.get("is_fixed"):
                 ops.append((1, bi, "1"))
                 bonus_changes.append(f"开启[{b['name']}]")
                 budget -= 1
-                if "人数" in b.get("name", "") or "出战" in b.get("desc", ""):
+                if any(k in b.get("name", "") for k in ("领队格子", "人数", "出战")):
                     extra_slots += 1
 
         party_changes: List[str] = []
         if desired_cards:
+            target_cap = avail_slots + extra_slots
+            # Guard: if LLM only listed newly added cards (fewer than target_cap), merge with existing deployed leaders first!
             seen_orgs: set[int] = set()
             deduped_cards: List[str] = []
-            for cid in desired_cards:
+            merged_candidates = list(desired_cards)
+            if len(desired_cards) < target_cap:
+                for s in slots:
+                    scid = s.get("card_id", "")
+                    if scid and scid not in merged_candidates:
+                        merged_candidates.insert(0, scid)
+            for cid in merged_candidates:
                 c = card_by_id.get(cid)
                 if not c:
                     continue
@@ -406,7 +425,7 @@ class BattleEngine:
                     continue
                 seen_orgs.add(oid)
                 deduped_cards.append(cid)
-                if len(deduped_cards) >= avail_slots + extra_slots:
+                if len(deduped_cards) >= target_cap:
                     break
             cur_by_slot = {int(s["slot_index"]): s.get("card_id", "") for s in slots}
             for s_idx, cid in enumerate(deduped_cards):
@@ -422,10 +441,6 @@ class BattleEngine:
             exec_party_fn = getattr(self.adapter, "execute_party_ops", None)
             if callable(exec_party_fn):
                 applied = bool(exec_party_fn(seq, ops))
-                if applied:
-                    # Force fingerprint refresh once game dumps updated party_state.r10
-                    with self._lock:
-                        self._last_party_fingerprint = None
 
         advice = {
             "seq": seq,

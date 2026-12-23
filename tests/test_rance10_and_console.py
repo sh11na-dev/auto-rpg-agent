@@ -650,7 +650,8 @@ def test_rance10_quest_map_auto_advance_stops_on_fork_and_party_bonus_optin(tmp_
         [
             "PARTY_HEADER\t1\t2\t2\t1\t8",
             "ADV_ELEM\t1",
-            "PB\t0\t全灭追击\t1\t0\t0\t1\t全灭后继续追击冲超杀",
+            # Real Rance 10 dumps is_enable=0 for all unused toggleable bonuses!
+            "PB\t0\t穷追猛打\t1\t0\t0\t0\t全灭后继续追击冲超杀",
             "PB\t1\t攻击强化\t10\t1\t0\t1\t全队攻击+10%",
             "SLOT\t0\tc_rance\t兰斯\t1\t1\t3\t600\t1200",
             "SLOT\t1\t\t\t0\t0\t0\t0\t0",
@@ -678,19 +679,21 @@ def test_rance10_quest_map_auto_advance_stops_on_fork_and_party_bonus_optin(tmp_
     # Default (both checkboxes OFF): party advises without writing party_command.r10, map does NOT auto-click
     p_adv = engine.poll_party_and_bonus()
     assert p_adv is not None and p_adv["applied"] is False
-    assert any("全灭追击" in x for x in p_adv["bonus_changes"])
+    assert any("穷追猛打" in x for x in p_adv["bonus_changes"])
     assert any("希露" in x for x in p_adv["party_changes"])
     assert not (bridge_dir / "party_command.r10").exists()
     assert engine.poll_quest_map() is None
     assert not (bridge_dir / "map_command.r10").exists()
 
-    # Enable opt-in auto-party & auto-map: applies PartyBonus + fills empty slot, and clicks linear branch_type=10!
+    # Enable opt-in auto-party & auto-map: applies PartyBonus + fills empty slot ONCE (no ping-pong!), then clicks branch_type=10!
     engine.set_auto_party_enabled(True)
     p_adv2 = engine.poll_party_and_bonus()
     assert p_adv2 is not None and p_adv2["applied"] is True
+    # Second poll on the same map_seq MUST NOT loop again!
+    assert engine.poll_party_and_bonus() is None
     pcmd_lines = (bridge_dir / "party_command.r10").read_bytes().decode("gbk").splitlines()
     assert pcmd_lines[0] == "1" and pcmd_lines[1] == "2"
-    assert pcmd_lines[2:5] == ["1", "0", "1"]       # g_partyBonus.SetUse(1, 0) -> 全灭追击
+    assert pcmd_lines[2:5] == ["1", "0", "1"]       # g_partyBonus.SetUse(1, 0) -> 穷追猛打
     assert pcmd_lines[5:8] == ["2", "1", "c_sill"]  # g_party.SetCardIdAutoWithIndex(1, "c_sill")
 
     engine.set_auto_map_advance_enabled(True)

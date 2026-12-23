@@ -67,7 +67,6 @@ OP_PUSHSTRUCTPAGE = 91
 OP_CALLMETHOD = 92
 OP_FUNC = 97
 OP_SWAP = 102
-OP_I_STRING = 106
 OP_DELETE = 119
 OP_A_REF = 121
 OP_DUP = 122
@@ -343,6 +342,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     HLL_STR_INT = sym.hll("String", "Int", 1)
     HLL_STR_EMPTY = sym.hll("String", "Empty", 1)
     HLL_STR_REPLACE = sym.hll("String", "Replace", 3)
+    HLL_INT_STRING = sym.hll("Int", "String", 1)
     HLL_ARR_FREE = sym.hll("Array", "Free", 1)
     HLL_ARR_NUMOF = sym.hll("Array", "Numof", 1)
     HLL_ARR_AT = sym.hll("Array", "At", 2)
@@ -463,13 +463,14 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     # ---- New function indices ----
     orig_fn_count = len(ain.functions)
-    FN_CLEAN = orig_fn_count + 0
-    FN_ENSURE_DIR = orig_fn_count + 1
-    FN_WRITE_IDLE = orig_fn_count + 2
-    FN_ON_ENTER = orig_fn_count + 3
-    FN_DUMP_STATE = orig_fn_count + 4
-    FN_ON_SEL = orig_fn_count + 5
-    FN_ON_FRAME = orig_fn_count + 6
+    FN_INT_STR = orig_fn_count + 0
+    FN_CLEAN = orig_fn_count + 1
+    FN_ENSURE_DIR = orig_fn_count + 2
+    FN_WRITE_IDLE = orig_fn_count + 3
+    FN_ON_ENTER = orig_fn_count + 4
+    FN_DUMP_STATE = orig_fn_count + 5
+    FN_ON_SEL = orig_fn_count + 6
+    FN_ON_FRAME = orig_fn_count + 7
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -582,7 +583,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     def tf_write_int(int_expr_fn) -> None:
         int_expr_fn()
-        cb.emit(OP_I_STRING)
+        cb.emit(OP_CALLFUNC, FN_INT_STR)
         cb.emit(OP_CALLHLL, HLL_TF_WRITE[0], HLL_TF_WRITE[1], -1)
         cb.emit(OP_POP)
 
@@ -610,7 +611,28 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     func_entries: List[bytes] = []
 
     # =========================================================================
-    # FN 0: AutoRPG_CleanText(s: string) -> string
+    # FN 0: AutoRPG_IntToStr(v: int) -> string   (uses native System 4.3 Int.String HLL)
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_INT_STR)
+    addr_int_str = cb.pc
+    cb.emit(OP_PUSHLOCALPAGE)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLHLL, HLL_INT_STRING[0], HLL_INT_STRING[1], -1)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_INT_STR)
+    func_entries.append(
+        _pack_func_entry(
+            addr_int_str,
+            "AutoRPG_IntToStr",
+            AinType(AIN_STRING, -1, 0),
+            1,
+            [_VarSpec("v", AinType(AIN_INT, -1, 0))],
+            enc,
+        )
+    )
+
+    # =========================================================================
+    # FN 1: AutoRPG_CleanText(s: string) -> string
     # =========================================================================
     cb.emit(OP_FUNC, FN_CLEAN)
     addr_clean = cb.pc

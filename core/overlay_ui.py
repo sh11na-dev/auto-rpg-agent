@@ -99,8 +99,58 @@ class TacticalOverlayWindow:
         self._review_var = tk.BooleanVar(value=bool(engine.config.enable_post_battle_review))
 
         self._build_ui()
+        self._win32_hwnd: Optional[int] = None
+        if platform.system() == "Windows":
+            self._init_win32_topmost()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Escape>", lambda _e: self.toggle_collapse())
+
+    def _init_win32_topmost(self) -> None:
+        """Promote overlay to Win32 HWND_TOPMOST + WS_EX_TOOLWINDOW without stealing game focus."""
+        try:
+            import ctypes
+
+            self.root.update_idletasks()
+            hwnd = int(self.root.winfo_id())
+            user32 = ctypes.windll.user32
+            # For overrideredirect tkinter windows, GetParent may return the outer frame hwnd
+            parent = user32.GetParent(hwnd)
+            if parent:
+                hwnd = int(parent)
+            self._win32_hwnd = hwnd
+
+            GWL_EXSTYLE = -20
+            WS_EX_TOPMOST = 0x00000008
+            WS_EX_TOOLWINDOW = 0x00000080
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
+            self._raise_win32_topmost()
+        except Exception:
+            self._win32_hwnd = None
+
+    def _raise_win32_topmost(self) -> None:
+        """Re-assert HWND_TOPMOST without activating/minimizing fullscreen games."""
+        if not self._win32_hwnd:
+            return
+        try:
+            import ctypes
+
+            HWND_TOPMOST = -1
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_NOACTIVATE = 0x0010
+            SWP_SHOWWINDOW = 0x0040
+            ctypes.windll.user32.SetWindowPos(
+                self._win32_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        except Exception:
+            pass
 
     def _build_ui(self) -> None:
         # Outer 1px border frame
@@ -400,6 +450,7 @@ class TacticalOverlayWindow:
     def _schedule_poll(self) -> None:
         if not self.root.winfo_exists():
             return
+        self._raise_win32_topmost()
         self.refresh_once()
         self.root.after(self._poll_ms, self._schedule_poll)
 

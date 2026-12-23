@@ -204,6 +204,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dcss-seed", type=int, default=42, help="Seed when using --adapter dcss")
     parser.add_argument("--delay", type=float, default=0.0, help="Action delay seconds")
     parser.add_argument(
+        "--allow-world-actions",
+        action="store_true",
+        help="Opt-in permission for non-battle world/dungeon actions via MCP advance_world",
+    )
+    parser.add_argument(
         "--transport",
         choices=["stdio", "streamable-http", "sse"],
         default="stdio",
@@ -215,6 +220,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def cli(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     service = create_default_service(args.config)
+    service.allow_world_actions = bool(args.allow_world_actions)
     if args.adapter is not None:
         res = service.attach_game(
             adapter=args.adapter,

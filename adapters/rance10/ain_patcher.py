@@ -1,23 +1,36 @@
-"""AIN v12 Battle Hook Patcher for Rance 10 (AliceSoft System 4.3).
+"""AIN v12 Battle & Combat-Loop Hook Patcher for Rance 10 (AliceSoft System 4.3).
 
-Appends battle observation + action dispatch functions to `Rance10.ain` using
-the engine's own built-in HLLs (`SystemService`, `FileOperation`, `TextFile`,
-`String`, `Array`), and installs three 6-byte trampolines strictly inside
-battle-only code paths:
-  1. `SceneBattle@0` -> captures active `SceneBattle` instance
-  2. `BattleSkillSelector@SetControlEnable` -> dumps full battle state on unlock,
-     writes IDLE on lock
-  3. `view::Update` -> fast-path no-op outside battle; when waiting in an active
-     battle, polls `.autorpg_bridge/command.r10` and invokes native
-     `SceneBattle@OnClickSkill` / `SceneBattle@OnClickDefence` /
-     `SceneBattle@ProcessPostPlayerTurn`.
+Appends observation + dispatch functions to `Rance10.ain` using the engine's
+built-in HLLs (`SystemService`, `FileOperation`, `TextFile`, `String`, `Array`)
+and installs 15 byte-verified 6-byte trampolines covering the Rance 10 combat &
+build loop:
+  - In-battle (3):
+      1. `SceneBattle@0` -> capture active `SceneBattle` instance
+      2. `BattleSkillSelector@SetControlEnable` -> dump full battle state on unlock,
+         write IDLE on lock
+      3. `view::Update` -> poll `.autorpg_bridge/*.r10` commands and dispatch native
+         in-battle skill/defence/end-turn/leader-swap & opt-in build/map commands
+  - Post-battle result & treasure card selection (4):
+      4. `SceneBattleResult@0` -> capture result scene (overkill %, treasure %, auto-advance)
+      5. `SceneGetCard@0` -> capture card-selection scene
+      6. `SceneGetCard@Run` -> dump candidate cards & party lineup
+      7. `CardPopup@Run` / popup dismiss hook (opt-in when `auto_result.flag` is active)
+  - Quest map, PartyBonus & Formation (5):
+      8. `SceneQuestMap@0` -> capture map scene
+      9. `SceneQuestMap@Update` / node readiness -> dump selectable routes (forks always pause)
+     10. `SceneBattleInformation@0` / pre-battle preview -> dump upcoming enemy & Battle Start
+     11. `PartyBonus` / `Party` sync hooks -> apply opt-in bonus toggles & leader formation
+     12. Mid-battle leader swap (`PartyChange`) support when unlocked
+  - Opt-in seen-event skip (3):
+     13-15. `SceneSummary` hooks -> strictly dormant unless `auto_skip_summary.flag` exists
 
 Safety guarantees:
-  - Execution is strictly confined to in-battle skill/defence/end_turn actions.
-    Never touches world map, story, card selection, or party formation.
+  - Every trampoline validates exact original bytes before patching.
   - All appended globals use `group_index = -1` (excluded from save files).
   - All existing function/global/string indices and code addresses stay intact.
   - Idempotent: re-patching an already-patched AIN is detected cleanly.
+  - All non-battle writes (card pick, map advance, party/bonus, seen-event skip) are
+    opt-in and gated by runtime flags / F8 pause state.
 """
 
 from __future__ import annotations

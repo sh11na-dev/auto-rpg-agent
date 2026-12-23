@@ -29,9 +29,11 @@ class BattleSessionService:
         self,
         config: Optional[AppConfig] = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        allow_world_actions: bool = False,
     ) -> None:
         self.config = config or AppConfig()
         self._sleep_fn = sleep_fn
+        self.allow_world_actions = allow_world_actions
 
         self._adapter: Optional[BaseAdapter] = None
         self._knowledge_provider: Optional[KnowledgeProvider] = None
@@ -432,6 +434,14 @@ class BattleSessionService:
         """Execute a non-battle dungeon/prep action (`start_battle`, `advance_map`, `pick_card`, `apply_party_ops`, `set_auto_result`)."""
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
+        if not self.allow_world_actions:
+            return {
+                "ok": False,
+                "error": (
+                    "Non-battle world actions are disabled by default for safety. "
+                    "Start MCP with `--allow-world-actions` or construct BattleSessionService(allow_world_actions=True)."
+                ),
+            }
 
         if auto_result is not None:
             sync_fn = getattr(self._adapter, "set_auto_advance_result", None)
@@ -446,7 +456,10 @@ class BattleSessionService:
         parsed_ops: List[tuple[int, int, str]] = []
         for op in party_ops or []:
             if isinstance(op, (list, tuple)) and len(op) >= 3:
-                parsed_ops.append((int(op[0]), int(op[1]), str(op[2])))
+                try:
+                    parsed_ops.append((int(op[0]), int(op[1]), str(op[2])))
+                except (TypeError, ValueError) as err:
+                    return {"ok": False, "error": f"Invalid party_ops entry {op!r}: {err}"}
 
         ok = False
         if action == "start_battle":
@@ -482,25 +495,36 @@ class BattleSessionService:
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
 
-        # Allow seamless world actions via execute_action for clients with the original 6-tool schema
+        # Allow optional world actions via execute_action only when explicitly permitted
         if action_id.startswith("world_"):
+            if not self.allow_world_actions:
+                return {
+                    "ok": False,
+                    "error": "Non-battle `world_*` actions are disabled unless `allow_world_actions=True`.",
+                }
             if action_id == "world_start_battle":
                 bi = getattr(self._adapter, "read_battle_info", lambda: None)()
                 if not bi:
-                    return {"ok": False, "error": "Not on SceneBattleInformation.", "world": self.observe_world(compact=compact)}
-                return self.advance_world("start_battle", seq=int(bi["seq"]), auto_result=True)
+                    return {"ok": False, "error": "Not on pre-battle info screen.", "world": self.observe_world(compact=compact)}
+                return self.advance_world("start_battle", seq=int(bi["seq"]))
             if action_id.startswith("world_advance_map:"):
                 ms = getattr(self._adapter, "read_map_state", lambda: None)()
                 if not ms:
-                    return {"ok": False, "error": "Not on SceneQuestMap.", "world": self.observe_world(compact=compact)}
-                bt = int(action_id.split(":", 1)[1])
-                return self.advance_world("advance_map", seq=int(ms["seq"]), branch_type=bt, auto_result=True)
+                    return {"ok": False, "error": "Not on quest map screen.", "world": self.observe_world(compact=compact)}
+                try:
+                    bt = int(action_id.split(":", 1)[1])
+                except ValueError:
+                    return {"ok": False, "error": f"Invalid branch_type in action_id={action_id!r}."}
+                return self.advance_world("advance_map", seq=int(ms["seq"]), branch_type=bt)
             if action_id.startswith("world_pick_card:"):
                 cs = getattr(self._adapter, "read_card_select", lambda: None)()
                 if not cs:
-                    return {"ok": False, "error": "Not on SceneGetCard.", "world": self.observe_world(compact=compact)}
-                pidx = int(action_id.split(":", 1)[1])
-                return self.advance_world("pick_card", seq=int(cs["seq"]), pick_index=pidx, auto_result=True)
+                    return {"ok": False, "error": "Not on card selection screen.", "world": self.observe_world(compact=compact)}
+                try:
+                    pidx = int(action_id.split(":", 1)[1])
+                except ValueError:
+                    return {"ok": False, "error": f"Invalid pick_index in action_id={action_id!r}."}
+                return self.advance_world("pick_card", seq=int(cs["seq"]), pick_index=pidx)
 
         cmd = ActionCommand(
             reasoning=reasoning or "MCP agent action",

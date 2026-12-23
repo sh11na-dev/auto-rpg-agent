@@ -54,22 +54,31 @@ auto-rpg-agent/
 │   ├── llm_client.py     # 兼容 OpenAI 格式的客户端、紧凑 JSON、Turn Plan 与多模态/JSON 强约束
 │   ├── router.py         # 战斗难度判断、本地启发式规则与 Fast/Smart 模型路由
 │   ├── engine.py         # 主循环：Observe -> 熔断校验 -> Diff/Enrich -> Plan/Think -> Retry -> Act
-│   └── mcp_service.py    # 面向 Agent 窗口与短命子代理的无状态友好战斗会话服务
+│   ├── automation.py     # 通用插件扩展点：AdapterToggleSpec 与 BaseWorldAutomation（战外流程解耦）
+│   ├── overlay_ui.py     # 单屏置顶半透明浮窗（按 adapter.get_automation_toggles() 动态渲染插件开关）
+│   └── mcp_service.py    # 面向 Agent 窗口与短命子代理的无状态友好战斗会话服务（默认禁用战外写操作）
 ├── adapters/
-│   ├── base.py           # BaseAdapter 抽象基类（社区插件标准）
+│   ├── base.py           # BaseAdapter 抽象基类（含可选 get_automation_toggles / create_world_automation）
 │   ├── bridge/           # 通用 JSON 文件桥接适配器（“人造日志” Mod 标准接入）
 │   ├── rpgmaker_mvz/     # 通用 RPG Maker MV/MZ 插件（1 个 JS 插件通吃数千款剧情向 RPG）
 │   ├── mock_rpg/         # 类兰斯10机制的纯文本模拟战斗插件（Phase 1 脱离游戏验证）
 │   ├── dcss/             # 开源真机示范插件（DCSS PTY + 药水/卷轴/魔杖 + 静态词典）
-│   └── rance10/          # 个人示范插件（v1 视觉ROI+静态词典 -> 可平滑升级 .ain/内存）
+│   └── rance10/          # 《兰斯 10》深度自包含插件（原生 HLL DLL + AIN 字节码 Hook + world_automation.py）
 ├── tests/                # 单元测试与端到端闭环验证
 ├── config.example.yaml   # 配置模板（API Key、Base URL、路由模型、预算熔断、全局热键）
-├── config.yaml           # 本地运行配置
 ├── main.py               # 模式一：独立 CLI + BYOK API + 全局热键（F8）托管入口
-├── mcp_server.py         # 模式二：标准 MCP Server 入口（供 Agent 窗口/短命子代理零 Key 接管）
+├── mcp_server.py         # 模式二：标准 MCP Server 入口（--allow-world-actions 显式授权战外写入）
 ├── MCP_GUIDE.md          # MCP 客户端配置与短命子代理单场托管指南
 └── pyproject.toml        # 依赖管理
 ```
+
+### 3.1 分层能力边界（Core vs 深度游戏插件）
+
+为防止特定游戏的战外机制污染通用核心，框架采用三层能力边界：
+
+* **L0（`core/` 通用战斗闭环）：** 所有游戏默认只包含战斗内 `Observe -> Think -> Act`、战后复盘与跨场战术记忆，不硬编码任何特定游戏的抽卡、编队或地图逻辑。
+* **L1（只读战外顾问，默认开启）：** 插件可在战外输出只读建议（如宝箱选卡推荐、编队/部队加成建议）到浮窗，不自动点击。
+* **L2（插件自包含的 Opt-in 养成/线性推图自动化）：** 对战斗与构筑强耦合的深度插件（如 `adapters/rance10/world_automation.py`），通过 `BaseWorldAutomation` 与 `AdapterToggleSpec` 独立实现**默认关闭、按需勾选**的辅助能力（宝箱自动选卡、自动应用部队加成/补齐空位、线性迷宫自动推进、已读总结跳过）；所有写操作统一受 `F8` 暂停与会话预算熔断约束，且**遇到分岔路口或剧情抉择一律停止交还玩家**。
 
 ---
 

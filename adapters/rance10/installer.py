@@ -83,10 +83,24 @@ def bundled_dll_path() -> Path:
     return Path(__file__).resolve().parent / "native" / DLL_FILENAME
 
 
+def _find_latest_backup(ain_path: Path) -> Optional[Path]:
+    """Find the most recent SHA-keyed backup or legacy `Rance10.ain.autorpg.bak`."""
+    sha_backups = sorted(
+        ain_path.parent.glob(f"{ain_path.name}.*{BACKUP_SUFFIX}"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if sha_backups:
+        return sha_backups[0]
+    legacy = ain_path.with_name(ain_path.name + BACKUP_SUFFIX)
+    return legacy if legacy.exists() else None
+
+
 def install_rance10_bridge(
     game_dir: str | Path,
     register_hll: bool = True,
     patch_battle_hooks: bool = True,
+    allow_skip_hooks: bool = False,
 ) -> Dict[str, Any]:
     """Install AutoRPG_R10.dll into DLL/ and safely patch Rance10.ain (with SHA-256 verified backup)."""
     layout = detect_rance10_layout(game_dir)
@@ -100,15 +114,17 @@ def install_rance10_bridge(
     dst_dll = layout.dll_dir / DLL_FILENAME
     shutil.copy2(src_dll, dst_dll)
 
-    backup_path = layout.ain_path.with_name(layout.ain_path.name + BACKUP_SUFFIX)
+    raw_original = layout.ain_path.read_bytes()
+    orig_sha = hashlib.sha256(raw_original).hexdigest()
+    existing_backup = _find_latest_backup(layout.ain_path)
+    backup_path = existing_backup or layout.ain_path.with_name(f"{layout.ain_path.name}.{orig_sha[:12]}{BACKUP_SUFFIX}")
     if not backup_path.exists():
         shutil.copy2(layout.ain_path, backup_path)
 
     hll_index: Optional[int] = None
     hook_info: Optional[Dict[str, Any]] = None
     if register_hll or patch_battle_hooks:
-        raw = layout.ain_path.read_bytes()
-        plain, was_ai2 = decode_ain_bytes(raw)
+        plain, was_ai2 = decode_ain_bytes(raw_original)
         patched_plain = plain
         if register_hll:
             patched_plain, hll_index = append_hll_library(
@@ -118,7 +134,19 @@ def install_rance10_bridge(
             try:
                 patched_plain, hook_info = patch_rance10_battle_hooks(patched_plain)
             except ValueError as err:
-                # Synthetic minimal AIN fixtures (e.g. unit tests) lack full Rance 10 battle structs
+                if not allow_skip_hooks:
+                    # Fail closed: keep Rance10.ain untouched and report exact error
+                    return {
+                        "ok": False,
+                        "error": f"Failed to patch Rance10.ain battle hooks: {err}",
+                        "dll_file": str(dst_dll),
+                        "ain_file": str(layout.ain_path),
+                        "backup_file": str(backup_path),
+                        "backup_sha256": hashlib.sha256(backup_path.read_bytes()).hexdigest(),
+                        "hll_library_index": hll_index,
+                        "battle_hooks": {"skipped": False, "error": str(err)},
+                        "bridge_dir": str(layout.bridge_dir),
+                    }
                 hook_info = {"skipped": True, "reason": str(err)}
         if patched_plain != plain:
             out_bytes = encode_ain_bytes(patched_plain, compress_ai2=was_ai2)
@@ -148,9 +176,9 @@ def uninstall_rance10_bridge(game_dir: str | Path) -> Dict[str, Any]:
         dst_dll.unlink()
         removed_dll = True
 
-    backup_path = layout.ain_path.with_name(layout.ain_path.name + BACKUP_SUFFIX)
+    backup_path = _find_latest_backup(layout.ain_path)
     restored = False
-    if backup_path.exists():
+    if backup_path is not None and backup_path.exists():
         shutil.copy2(backup_path, layout.ain_path)
         backup_path.unlink()
         restored = True
@@ -188,7 +216,7 @@ def cli(argv: Optional[List[str]] = None) -> int:
     else:
         res = uninstall_rance10_bridge(args.game_dir)
     print(json.dumps(res, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":

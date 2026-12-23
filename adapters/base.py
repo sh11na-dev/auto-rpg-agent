@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, List, Optional
 
+from core.automation import AdapterToggleSpec, BaseWorldAutomation
 from core.config import KnowledgeConfig
 from core.knowledge import KnowledgeProvider
 from core.protocol import ActionCommand, BattleState
+
+if TYPE_CHECKING:
+    from core.engine import BattleEngine
 
 
 class BaseAdapter(ABC):
@@ -31,6 +35,17 @@ class BaseAdapter(ABC):
     @abstractmethod
     def execute(self, cmd: ActionCommand) -> bool:
         """Translate a validated ActionCommand into concrete game input."""
+
+    def close(self) -> None:
+        """Release resources and clean up any runtime flags/handles on shutdown."""
+
+    def get_automation_toggles(self) -> List[AdapterToggleSpec]:
+        """Optional opt-in automation toggles advertised by this adapter to HUD/UI layers."""
+        return []
+
+    def create_world_automation(self, engine: "BattleEngine") -> Optional[BaseWorldAutomation]:
+        """Optional plugin-owned controller for combat-adjacent build/loot/linear-dungeon loops."""
+        return None
 
     def get_game_rules(self) -> str:
         """Optional game-specific tactical rules injected into the LLM system prompt."""

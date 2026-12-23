@@ -100,10 +100,12 @@ class TacticalOverlayWindow:
 
         self._persistent_var = tk.BooleanVar(value=False)
         self._review_var = tk.BooleanVar(value=bool(engine.config.enable_post_battle_review))
-        self._auto_pick_var = tk.BooleanVar(value=bool(engine.config.enable_auto_pick_card))
-        self._auto_map_var = tk.BooleanVar(value=bool(engine.config.enable_auto_map_advance))
-        self._auto_party_var = tk.BooleanVar(value=bool(engine.config.enable_auto_party))
-        self._auto_skip_var = tk.BooleanVar(value=bool(engine.config.enable_auto_skip_summary))
+        self._toggle_specs = list(engine.adapter.get_automation_toggles())
+        self._toggle_vars: Dict[str, tk.BooleanVar] = {
+            spec.key: tk.BooleanVar(value=bool(getattr(engine.config, spec.key, spec.default)))
+            for spec in self._toggle_specs
+        }
+        self._rendered_warning: Optional[str] = None
 
         self._build_ui()
         self._win32_hwnd: Optional[int] = None
@@ -249,73 +251,28 @@ class TacticalOverlayWindow:
         )
         review_chk.pack(side=tk.RIGHT)
 
-        # Second compact toolbar row for opt-in automation switches
-        opt_bar = tk.Frame(self._body, bg=self.CARD_BG, pady=2, padx=8)
-        opt_bar.pack(fill=tk.X, padx=6, pady=(0, 4))
-
-        auto_pick_chk = tk.Checkbutton(
-            opt_bar,
-            text="自动选卡",
-            variable=self._auto_pick_var,
-            command=self._on_toggle_auto_pick,
-            bg=self.CARD_BG,
-            fg=self.WARN,
-            selectcolor=self.INPUT_BG,
-            activebackground=self.CARD_BG,
-            activeforeground=self.WARN,
-            font=self._font_small,
-            bd=0,
-            highlightthickness=0,
-        )
-        auto_pick_chk.pack(side=tk.LEFT, padx=(0, 8))
-
-        auto_map_chk = tk.Checkbutton(
-            opt_bar,
-            text="自动推图",
-            variable=self._auto_map_var,
-            command=self._on_toggle_auto_map,
-            bg=self.CARD_BG,
-            fg=self.ACCENT,
-            selectcolor=self.INPUT_BG,
-            activebackground=self.CARD_BG,
-            activeforeground=self.ACCENT,
-            font=self._font_small,
-            bd=0,
-            highlightthickness=0,
-        )
-        auto_map_chk.pack(side=tk.LEFT, padx=(0, 8))
-
-        auto_party_chk = tk.Checkbutton(
-            opt_bar,
-            text="自动配队/加成",
-            variable=self._auto_party_var,
-            command=self._on_toggle_auto_party,
-            bg=self.CARD_BG,
-            fg=self.OK,
-            selectcolor=self.INPUT_BG,
-            activebackground=self.CARD_BG,
-            activeforeground=self.OK,
-            font=self._font_small,
-            bd=0,
-            highlightthickness=0,
-        )
-        auto_party_chk.pack(side=tk.LEFT, padx=(0, 8))
-
-        auto_skip_chk = tk.Checkbutton(
-            opt_bar,
-            text="跳已看剧情",
-            variable=self._auto_skip_var,
-            command=self._on_toggle_auto_skip,
-            bg=self.CARD_BG,
-            fg=self.MUTED,
-            selectcolor=self.INPUT_BG,
-            activebackground=self.CARD_BG,
-            activeforeground=self.TEXT,
-            font=self._font_small,
-            bd=0,
-            highlightthickness=0,
-        )
-        auto_skip_chk.pack(side=tk.LEFT)
+        # Second compact toolbar row rendered ONLY when the active adapter advertises opt-in toggles
+        if self._toggle_specs:
+            opt_bar = tk.Frame(self._body, bg=self.CARD_BG, pady=2, padx=8)
+            opt_bar.pack(fill=tk.X, padx=6, pady=(0, 4))
+            for idx, spec in enumerate(self._toggle_specs):
+                var = self._toggle_vars[spec.key]
+                chk = tk.Checkbutton(
+                    opt_bar,
+                    text=spec.label,
+                    variable=var,
+                    command=lambda k=spec.key, v=var: self.engine.set_adapter_toggle(k, bool(v.get())),
+                    bg=self.CARD_BG,
+                    fg=spec.color,
+                    selectcolor=self.INPUT_BG,
+                    activebackground=self.CARD_BG,
+                    activeforeground=spec.color,
+                    font=self._font_small,
+                    bd=0,
+                    highlightthickness=0,
+                )
+                pad_right = 8 if idx + 1 < len(self._toggle_specs) else 0
+                chk.pack(side=tk.LEFT, padx=(0, pad_right))
 
         # Live AI commentary & review text feed
         feed_frame = tk.Frame(self._body, bg=self.BG)
@@ -446,18 +403,6 @@ class TacticalOverlayWindow:
     def _on_toggle_review(self) -> None:
         self.engine.set_post_battle_review_enabled(bool(self._review_var.get()))
 
-    def _on_toggle_auto_pick(self) -> None:
-        self.engine.set_auto_pick_card_enabled(bool(self._auto_pick_var.get()))
-
-    def _on_toggle_auto_map(self) -> None:
-        self.engine.set_auto_map_advance_enabled(bool(self._auto_map_var.get()))
-
-    def _on_toggle_auto_party(self) -> None:
-        self.engine.set_auto_party_enabled(bool(self._auto_party_var.get()))
-
-    def _on_toggle_auto_skip(self) -> None:
-        self.engine.set_auto_skip_summary_enabled(bool(self._auto_skip_var.get()))
-
     def _on_send_directive(self) -> None:
         text = self._entry.get().strip()
         if not text:
@@ -479,10 +424,9 @@ class TacticalOverlayWindow:
         self._dot_label.configure(fg=self.WARN if paused else self.OK)
         self._pause_btn.configure(text="继续" if paused else "暂停")
         self._review_var.set(bool(snap.get("enable_post_battle_review")))
-        self._auto_pick_var.set(bool(snap.get("enable_auto_pick_card")))
-        self._auto_map_var.set(bool(snap.get("enable_auto_map_advance")))
-        self._auto_party_var.set(bool(snap.get("enable_auto_party")))
-        self._auto_skip_var.set(bool(snap.get("enable_auto_skip_summary")))
+        for key, var in self._toggle_vars.items():
+            if key in snap:
+                var.set(bool(snap.get(key)))
 
         st = snap.get("state")
         if st:
@@ -515,6 +459,7 @@ class TacticalOverlayWindow:
             else None
         )
         halt_reason = snap.get("halt_reason")
+        last_warning = snap.get("last_warning")
 
         if (
             len(steps) != self._rendered_step_count
@@ -522,6 +467,7 @@ class TacticalOverlayWindow:
             or card_key != self._rendered_card_seq
             or map_key != self._rendered_map_seq
             or party_key != self._rendered_party_key
+            or last_warning != self._rendered_warning
             or halt_reason
         ):
             self._rendered_step_count = len(steps)
@@ -529,13 +475,14 @@ class TacticalOverlayWindow:
             self._rendered_card_seq = card_key
             self._rendered_map_seq = map_key
             self._rendered_party_key = party_key
+            self._rendered_warning = last_warning
             self._feed.configure(state=tk.NORMAL)
             self._feed.delete("1.0", tk.END)
 
-            if not steps and not last_rev and not card_adv and not map_alert and not party_adv:
+            if not steps and not last_rev and not card_adv and not map_alert and not party_adv and not last_warning:
                 self._feed.insert(
                     tk.END,
-                    "进入战斗后这里会实时滚动 AI 的出牌与吐槽。\n下方输入框可随时下达临时/常驻战术指令。\n",
+                    "进入战斗后这里会实时滚动 AI 的出牌与发言。\n下方输入框可随时下达临时/常驻战术指令。\n",
                     "muted",
                 )
             else:
@@ -608,6 +555,9 @@ class TacticalOverlayWindow:
                     self._feed.insert(tk.END, f"  候选: {cand_line}\n", "muted")
                 if card_adv.get("reasoning"):
                     self._feed.insert(tk.END, f"  {card_adv['reasoning']}\n", "body")
+
+            if last_warning:
+                self._feed.insert(tk.END, f"\n⚠ {last_warning}\n", "card_title")
 
             if halt_reason:
                 self._feed.insert(tk.END, f"\n⚠ 熔断暂停: {halt_reason}\n", "halt")

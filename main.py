@@ -451,6 +451,7 @@ def cli(argv: Optional[list[str]] = None) -> int:
                     )
                 except BaseException as err:  # noqa: BLE001
                     worker_error.append(err)
+                    engine.halt_reason = f"后台引擎异常退出: {err}"
 
             worker = threading.Thread(target=_run_engine, daemon=True)
             worker.start()

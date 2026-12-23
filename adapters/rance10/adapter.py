@@ -4,16 +4,21 @@ and JSON bridge (`state.json`/`command.json` via AutoRPG_R10.dll).
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from adapters.bridge.adapter import FileBridgeAdapter
+from core.automation import AdapterToggleSpec, BaseWorldAutomation
 from core.protocol import ActionCommand, AvailableAction, BattleState, Entity
+
+if TYPE_CHECKING:
+    from core.engine import BattleEngine
 
 _COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
 _R10_LINEBREAK_RE = re.compile(
@@ -950,6 +955,24 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self._stale_result_cutoff: float = 0.0
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+        self._battle_counter: int = 0
+        self._was_in_battle: bool = False
+        self._last_battle_turn: int = 0
+        atexit.register(self._cleanup_flags)
+
+    def _cleanup_flags(self) -> None:
+        self.set_auto_advance_result(False)
+        self.set_auto_skip_summary(False)
+
+    def get_automation_toggles(self) -> List[AdapterToggleSpec]:
+        from adapters.rance10.world_automation import RANCE10_TOGGLE_SPECS
+
+        return list(RANCE10_TOGGLE_SPECS)
+
+    def create_world_automation(self, engine: "BattleEngine") -> Optional[BaseWorldAutomation]:
+        from adapters.rance10.world_automation import Rance10WorldAutomation
+
+        return Rance10WorldAutomation(self)
 
     def attach(self) -> bool:
         ok = super().attach()
@@ -1073,13 +1096,13 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self._last_result_key = key
         return parsed
 
-    def detach(self) -> None:
-        self.set_auto_advance_result(False)
-        self.set_auto_skip_summary(False)
+    def close(self) -> None:
+        self._cleanup_flags()
         self._attached = False
-        close_fn = getattr(super(), "close", None)
-        if callable(close_fn):
-            close_fn()
+        super().close()
+
+    def detach(self) -> None:
+        self.close()
 
     def set_auto_advance_result(self, enabled: bool) -> None:
         """Toggle opt-in auto-click through SceneBattleResult -> SceneGetCard & new-card popups."""
@@ -1164,6 +1187,20 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
                 if parsed is None:
                     return None
                 self._active_mode = "r10"
+                awaiting = bool(parsed.get("awaiting_input", False))
+                animating = bool(parsed.get("in_battle_animation", False))
+                if not awaiting and not animating:
+                    self._was_in_battle = False
+                    self._last_battle_turn = 0
+                elif awaiting and isinstance(parsed.get("state"), dict):
+                    st_dict = parsed["state"]
+                    turn_now = int(st_dict.get("turn", 1) or 1)
+                    if not self._was_in_battle or (turn_now == 1 and self._last_battle_turn > 1):
+                        self._battle_counter += 1
+                    self._was_in_battle = True
+                    self._last_battle_turn = turn_now
+                    base_bid = str(st_dict.get("battle_id") or "r10_battle")
+                    st_dict["battle_id"] = f"{base_bid}_{self._battle_counter}"
                 return f"r10_seq:{parsed['seq']}", parsed
             except OSError:
                 return None

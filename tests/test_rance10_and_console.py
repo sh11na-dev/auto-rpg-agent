@@ -106,19 +106,26 @@ def test_ain_v12_parser_inspector_and_safe_install_restore(tmp_path: Path):
     assert any(s["name"] == "BattleContext" for s in report["battle_structs"])
     assert any(f["name"] == "BattleSelector@Run" for f in report["battle_functions"])
 
-    # 3. Safe install (idempotent HLL0 registration + backup)
-    res1 = install_rance10_bridge(game_dir, register_hll=True)
-    res2 = install_rance10_bridge(game_dir, register_hll=True)
+    # 3a. Fail-closed by default when AIN lacks battle hook symbols (Rance10.ain must stay untouched)
+    res_fail = install_rance10_bridge(game_dir, register_hll=True)
+    assert res_fail["ok"] is False
+    assert "error" in res_fail
+    assert ain_path.read_bytes() == original_bytes
+
+    # 3b. Explicit allow_skip_hooks=True succeeds idempotently with SHA-keyed backup
+    res1 = install_rance10_bridge(game_dir, register_hll=True, allow_skip_hooks=True)
+    res2 = install_rance10_bridge(game_dir, register_hll=True, allow_skip_hooks=True)
     assert res1["ok"] is True and res1["hll_library_index"] == 1
     assert res2["ok"] is True and res2["hll_library_index"] == 1
     assert (game_dir / "DLL" / "AutoRPG_R10.dll").exists()
-    assert (game_dir / "Rance10.ain.autorpg.bak").exists()
+    expected_backup = game_dir / f"Rance10.ain.{original_sha[:12]}.autorpg.bak"
+    assert expected_backup.exists()
 
     patched = parse_ain(ain_path, encoding="gbk")
     assert [lib.name for lib in patched.hll_libraries] == ["SystemService", "AutoRPG_R10"]
     assert len(patched.hll_libraries[1].functions) == 22
 
-    # 4. Uninstall restores Rance10.ain byte-for-byte
+    # 4. Uninstall restores Rance10.ain byte-for-byte from SHA-keyed backup
     un = uninstall_rance10_bridge(game_dir)
     assert un["ok"] is True and un["removed_dll"] is True and un["restored_ain_from_backup"] is True
     assert un["ain_sha256"] == original_sha
@@ -776,7 +783,22 @@ def test_rance10_battle_info_prebattle_start_and_mcp_world_control(tmp_path: Pat
     assert world["battle_info"]["is_boss"] is True
     assert world["battle_info"]["weak_point"] == "炎"
 
-    res = svc.advance_world(
+    # By default allow_world_actions=False blocks external MCP world mutations
+    blocked = svc.advance_world(
+        action="start_battle",
+        seq=3,
+        party_ops=[[1, 5, "1"]],
+        auto_result=True,
+        wait_seconds=0.0,
+    )
+    assert blocked["ok"] is False
+    assert "allow_world_actions" in blocked["error"]
+    assert not (bridge_dir / "binfo_command.r10").exists()
+
+    # With allow_world_actions=True, advance_world executes normally
+    svc_rw = BattleSessionService(allow_world_actions=True)
+    svc_rw.attach_existing_adapter(adapter)
+    res = svc_rw.advance_world(
         action="start_battle",
         seq=3,
         party_ops=[[1, 5, "1"], [2, 1, "Lv35 希露"]],
@@ -821,7 +843,7 @@ def test_rance10_action_proc_melee_ranged_text_cleanup_and_auto_skip_flag(tmp_pa
     assert "物理(远)" in a1.description
     assert "r " not in a1.description and "(远程) 命中率 +25%" in a1.description
 
-    # Opt-in auto_skip_summary.flag lifecycle (OFF by default, removed on pause or detach)
+    # Opt-in auto_skip_summary.flag lifecycle (OFF by default, removed on pause or close/detach)
     router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
     engine = BattleEngine(adapter=adapter, router=router, config=EngineConfig())
     assert not (bridge_dir / "auto_skip_summary.flag").exists()
@@ -831,5 +853,96 @@ def test_rance10_action_proc_melee_ranged_text_cleanup_and_auto_skip_flag(tmp_pa
     assert not (bridge_dir / "auto_skip_summary.flag").exists()
     engine.set_paused(False)
     assert (bridge_dir / "auto_skip_summary.flag").exists()
-    adapter.detach()
+    adapter.close()
     assert not (bridge_dir / "auto_skip_summary.flag").exists()
+
+
+def test_p0_pause_blocks_card_autopick_and_budget_halts_plugin_llm(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    card_tsv = "\n".join(
+        [
+            "CARD_HEADER\t7\t1\t0\t12000\t12000\t3\t0\t0\t0",
+            "CAND\t0\t希露\t::c種別通用\tRare\tOnFirst\t2\t0\t2\t800\t700\t::c参战",
+            "CAND_SKILL\t0\t治疗术\t1\t1\t回复我方50%HP",
+            "CAND\t1\t利萨斯士兵\t::c種別通用\tCommon\tNone\t1\t0\t1\t500\t400\t::c参战",
+            "END",
+        ]
+    )
+    (bridge_dir / "card_select.r10").write_bytes((card_tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
+    engine = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(enable_auto_pick_card=True, max_session_tokens=100),
+    )
+
+    # 1. When paused (F8), poll_card_selection MUST NOT write card_command.r10 even if enable_auto_pick_card=True
+    engine.set_paused(True)
+    adv = engine.poll_card_selection()
+    assert adv is not None
+    assert adv["auto_picked"] is False
+    assert not (bridge_dir / "card_command.r10").exists()
+
+    # 2. Exceeding session token budget halts LLM calls in review & plugin automation
+    engine.usage_tracker.record(
+        model="deepseek-chat",
+        usage=TokenUsage(prompt_tokens=120, completion_tokens=20, total_tokens=140),
+    )
+    assert engine.check_llm_budget() is False
+    assert engine.halt_reason is not None
+
+
+def test_p0_unique_battle_id_per_encounter_and_plugin_toggle_decoupling(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+
+    def write_battle(seq: int, turn: int) -> None:
+        tsv = "\n".join(
+            [
+                f"HEADER\t{seq}\t{turn}\t0\t3\t5\t2\t0\t1\t0\t10\t0\t0",
+                "ALLY\t10000\t10000\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0",
+                "ENEMY\t哈尼\t5000\t5000\t500\t0\t0\t0\t0\t1\t1\t怪物",
+                "SKILL\t0\t0\t兰斯\t2000\t101\t突击\t0\t1\t1\t100\t0\t0\t攻击\t0\t3\t1\t1.00\t0\t0\t0",
+                "END",
+            ]
+        )
+        (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+
+    # Battle 1 (turn 1 -> turn 2 keeps same battle_id)
+    write_battle(seq=1, turn=1)
+    s1 = adapter.read_state()
+    write_battle(seq=2, turn=2)
+    s2 = adapter.read_state()
+    assert s1.battle_id == s2.battle_id
+
+    # Leave battle -> enter Battle 2 against the exact same enemy ("哈尼") -> MUST get new battle_id
+    (bridge_dir / "state.r10").unlink()
+    assert adapter.is_in_battle() is False
+    write_battle(seq=3, turn=1)
+    s3 = adapter.read_state()
+    assert s3.battle_id != s1.battle_id
+
+    # Capability-driven decoupling: MockRPG exposes zero world toggles; Rance10 exposes 4 opt-in toggles
+    mock_adapter = MockRPGAdapter(boss_battle=False)
+    assert mock_adapter.get_automation_toggles() == []
+    r10_toggles = adapter.get_automation_toggles()
+    assert [t.key for t in r10_toggles] == [
+        "enable_auto_pick_card",
+        "enable_auto_map_advance",
+        "enable_auto_party",
+        "enable_auto_skip_summary",
+    ]
+    router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
+    engine = BattleEngine(adapter=adapter, router=router, config=EngineConfig())
+    engine.set_adapter_toggle("enable_auto_pick_card", True)
+    assert engine.config.enable_auto_pick_card is True
+    engine.set_adapter_toggle("nonexistent_toggle", True)
+    assert not hasattr(engine.config, "nonexistent_toggle")
+

@@ -62,6 +62,24 @@ def render_review(review: BattleReview) -> None:
     )
 
 
+def render_card_advice(advice: dict) -> None:
+    """Display post-battle treasure card recommendation or auto-pick result in the terminal."""
+    mode = "已自动选卡" if advice.get("auto_picked") else "只读建议（待玩家点击）"
+    cands = " | ".join(
+        f"[{c['index'] + 1}] {c['name']}({c['rare_type']}/{c['get_state']})"
+        for c in (advice.get("candidates") or [])
+    )
+    console.print(
+        Panel(
+            f"[bold yellow]推荐:[/] [{int(advice['recommended_index']) + 1}] {advice['recommended_name']} ({mode})\n"
+            f"[dim]候选: {cands}[/]\n"
+            f"[bold cyan]理由:[/] {advice.get('reasoning', '')}",
+            title="战后宝箱选卡顾问",
+            border_style="yellow",
+        )
+    )
+
+
 def render_step(state: BattleState, result: StepResult) -> None:
     """Display a clean battle snapshot + AI action summary in the terminal."""
     ally_summary = " | ".join(
@@ -228,6 +246,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable automatic AI post-battle tactical review after each battle",
     )
+    parser.add_argument(
+        "--auto-pick-card",
+        action="store_true",
+        help="Allow AI to auto-click post-battle treasure card selection (off by default: read-only advice)",
+    )
     return parser.parse_args(argv)
 
 
@@ -242,6 +265,8 @@ def cli(argv: Optional[list[str]] = None) -> int:
         config.engine.action_delay_seconds = max(0.0, args.delay)
     if args.review:
         config.engine.enable_post_battle_review = True
+    if args.auto_pick_card:
+        config.engine.enable_auto_pick_card = True
     if args.overlay:
         config.runtime.enable_overlay = True
     if args.overlay_alpha is not None:
@@ -272,6 +297,7 @@ def cli(argv: Optional[list[str]] = None) -> int:
         knowledge_config=config.knowledge,
         on_step=render_step,
         on_review=render_review,
+        on_card_advice=render_card_advice,
     )
 
     console_server = None

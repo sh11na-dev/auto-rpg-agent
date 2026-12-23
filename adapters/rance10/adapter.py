@@ -323,6 +323,125 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_CARD_TYPE_MAP = {
+    "::c種別ＵＲ": "UR",
+    "::c種別ｍｏｄ": "MOD",
+    "::c種別通用": "角色",
+    "::c種別物品": "物品",
+}
+
+_CARD_STATE_MAP = {
+    "OnFirst": "新卡(首次获得)",
+    "Viewed": "未拥有",
+    "Have": "已有(升星突破)",
+    "Default": "普通",
+}
+
+_CARD_EVENT_MAP = {
+    "::c参战": "触发参战事件",
+    "::c裸体": "触发特殊事件",
+}
+
+
+def parse_r10_card_select_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/card_select.r10` emitted by the SceneGetCard hook."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+
+    first = lines[0].split("\t")
+    if first[0] == "CARD_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "awaiting_card_pick": False}
+
+    if first[0] != "CARD_HEADER" or len(first) < 6:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    seq = _i(first[1])
+    remaining_picks = max(1, _i(first[2], 1))
+    total_picks = max(1, _i(first[3], 1))
+    box_type = _i(first[4])
+    party_rank = _i(first[5])
+
+    party_cards: List[Dict[str, Any]] = []
+    candidates_by_idx: Dict[int, Dict[str, Any]] = {}
+    candidate_order: List[int] = []
+
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        tag = parts[0]
+        if tag == "PARTY_CARD" and len(parts) >= 5:
+            party_cards.append(
+                {
+                    "name": _strip_r10_tags(parts[1]),
+                    "atk": _i(parts[2]),
+                    "hp": _i(parts[3]),
+                    "star": _i(parts[4]),
+                }
+            )
+        elif tag == "CAND" and len(parts) >= 12:
+            idx = _i(parts[1])
+            raw_type = _strip_r10_tags(parts[3])
+            raw_rare = _strip_r10_tags(parts[4]) or "Normal"
+            raw_state = _strip_r10_tags(parts[5])
+            raw_ev = _strip_r10_tags(parts[11])
+            cand = {
+                "index": idx,
+                "name": _strip_r10_tags(parts[2]) or f"卡牌#{idx + 1}",
+                "card_type": _CARD_TYPE_MAP.get(raw_type, raw_type or "角色"),
+                "rare_type": raw_rare,
+                "get_state": _CARD_STATE_MAP.get(raw_state, raw_state or "普通"),
+                "star": _i(parts[6]),
+                "count": _i(parts[7]),
+                "org_id": _i(parts[8]),
+                "hp": _i(parts[9]),
+                "atk": _i(parts[10]),
+                "on_get_event": _CARD_EVENT_MAP.get(raw_ev, ""),
+                "skills": [],
+            }
+            candidates_by_idx[idx] = cand
+            candidate_order.append(idx)
+        elif tag == "CAND_SKILL" and len(parts) >= 6:
+            c_idx = _i(parts[1])
+            cand = candidates_by_idx.get(c_idx)
+            if cand is not None:
+                sk_name = _strip_r10_tags(parts[2])
+                sk_cost = _i(parts[3])
+                sk_kind = _i(parts[4])
+                sk_desc = _strip_r10_tags(parts[5])
+                kind_lbl = {1: "主动", 10: "自动", 20: "持续", 30: "被动"}.get(sk_kind, "技能")
+                if sk_name:
+                    cand["skills"].append(
+                        {
+                            "name": sk_name,
+                            "cost_ap": sk_cost,
+                            "kind": kind_lbl,
+                            "desc": sk_desc,
+                        }
+                    )
+
+    candidates = [candidates_by_idx[i] for i in candidate_order if i in candidates_by_idx]
+    if not candidates:
+        return None
+
+    return {
+        "seq": seq,
+        "awaiting_card_pick": True,
+        "remaining_picks": remaining_picks,
+        "total_picks": total_picks,
+        "box_type": box_type,
+        "party_rank": party_rank,
+        "party_cards": party_cards,
+        "candidates": candidates,
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -343,8 +462,35 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         super().__init__(bridge_dir=resolved_bridge)
         self.r10_state_path = self.bridge_dir / "state.r10"
         self.r10_command_path = self.bridge_dir / "command.r10"
+        self.r10_card_state_path = self.bridge_dir / "card_select.r10"
+        self.r10_card_command_path = self.bridge_dir / "card_command.r10"
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+
+    def read_card_select(self) -> Optional[Dict[str, Any]]:
+        """Read active post-battle treasure card-selection snapshot if present."""
+        if not self._attached or not self.r10_card_state_path.exists():
+            return None
+        try:
+            raw = self.r10_card_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_card_select_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("awaiting_card_pick"):
+            return None
+        return parsed
+
+    def execute_card_pick(self, seq: int, pick_index: int) -> bool:
+        """Send an explicit card-selection pick index to Rance 10 (only called when auto-pick is enabled)."""
+        if not self._attached:
+            return False
+        payload = f"{int(seq)}\n{int(pick_index)}\n"
+        tmp_path = self.r10_card_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_card_command_path)
+        return True
 
     def is_awaiting_animation(self) -> bool:
         """True while Rance 10 is still inside SceneBattle playing an action/enemy animation."""

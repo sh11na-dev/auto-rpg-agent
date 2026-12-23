@@ -399,3 +399,41 @@ def test_rance10_tsv_r10_bridge_gbk_roundtrip_with_bonuses_buffs_and_actions(tmp
     cmd_lines = (bridge_dir / "command.r10").read_text(encoding="ascii").splitlines()
     assert cmd_lines == ["7", "1", "0", "0"]
     assert adapter.is_in_battle() is False
+
+
+def test_rance10_card_select_advisor_default_readonly_and_optin_autopick(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    card_tsv = "\n".join(
+        [
+            "CARD_HEADER\t1\t1\t1\t0\t12",
+            "PARTY_CARD\t兰斯\t500\t1200\t3",
+            "CAND\t0\t普通士兵\t::c種別通用\tNormal\tHave\t1\t2\t1\t400\t200\t0",
+            "CAND_SKILL\t0\t普通斩击\t1\t1\t1.0倍物理伤害",
+            "CAND\t1\t上杉谦信\t::c種別通用\tRare\tOnFirst\t2\t0\t2\t900\t650\t::c参战",
+            "CAND_SKILL\t1\t车悬之阵\t0\t1\t0费高倍率物理连击",
+            "END",
+        ]
+    )
+    (bridge_dir / "card_select.r10").write_bytes((card_tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
+    engine = BattleEngine(adapter=adapter, router=router, config=EngineConfig(enable_auto_pick_card=False))
+
+    # 1. Default mode (enable_auto_pick_card=False): advises card #1 (Rare + OnFirst) WITHOUT writing card_command.r10
+    adv1 = engine.poll_card_selection()
+    assert adv1 is not None
+    assert adv1["recommended_index"] == 1
+    assert adv1["recommended_name"] == "上杉谦信"
+    assert adv1["auto_picked"] is False
+    assert not (bridge_dir / "card_command.r10").exists()
+
+    # 2. Opt-in auto-pick mode on next card_seq=2: writes card_command.r10 with exact seq & index
+    (bridge_dir / "card_select.r10").write_bytes((card_tsv.replace("CARD_HEADER\t1\t", "CARD_HEADER\t2\t") + "\n").encode("gbk"))
+    engine.set_auto_pick_card_enabled(True)
+    adv2 = engine.poll_card_selection()
+    assert adv2 is not None
+    assert adv2["auto_picked"] is True
+    assert (bridge_dir / "card_command.r10").read_text(encoding="ascii").splitlines() == ["2", "1"]

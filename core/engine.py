@@ -63,6 +63,7 @@ class BattleEngine:
         usage_tracker: Optional[UsageTracker] = None,
         on_step: Optional[Callable[[BattleState, StepResult], None]] = None,
         on_review: Optional[Callable[[BattleReview], None]] = None,
+        on_card_advice: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.adapter = adapter
         self.router = router
@@ -76,6 +77,7 @@ class BattleEngine:
         self.usage_tracker = usage_tracker or UsageTracker()
         self.on_step = on_step
         self.on_review = on_review
+        self.on_card_advice = on_card_advice
 
         self._lock = threading.RLock()
         self._prev_state: Optional[BattleState] = None
@@ -101,6 +103,8 @@ class BattleEngine:
         self._recent_step_feed: Deque[Dict[str, Any]] = deque(maxlen=40)
         self.reviews: List[BattleReview] = []
         self.last_review: Optional[BattleReview] = None
+        self.last_card_advice: Optional[Dict[str, Any]] = None
+        self._last_advised_card_seq: Optional[int] = None
 
     @property
     def is_paused(self) -> bool:
@@ -157,6 +161,114 @@ class BattleEngine:
     def set_post_battle_review_enabled(self, enabled: bool) -> None:
         with self._lock:
             self.config.enable_post_battle_review = bool(enabled)
+
+    def set_auto_pick_card_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.config.enable_auto_pick_card = bool(enabled)
+
+    def poll_card_selection(self) -> Optional[Dict[str, Any]]:
+        """Poll optional post-battle card selection; always advises, auto-picks ONLY when enabled."""
+        read_fn = getattr(self.adapter, "read_card_select", None)
+        if not callable(read_fn):
+            return None
+        card_snap = read_fn()
+        if not card_snap:
+            return None
+
+        seq = int(card_snap.get("seq", 0))
+        with self._lock:
+            if seq == self._last_advised_card_seq:
+                return None
+            self._last_advised_card_seq = seq
+            auto_pick_enabled = bool(self.config.enable_auto_pick_card)
+            persistent_dir = self._persistent_directive
+
+        candidates = card_snap.get("candidates") or []
+        if not candidates:
+            return None
+
+        valid_indices = [int(c["index"]) for c in candidates]
+        lines = [
+            f"战后宝箱选卡（还可选择 {card_snap.get('remaining_picks', 1)}/{card_snap.get('total_picks', 1)} 张，部队等级={card_snap.get('party_rank', 0)}）："
+        ]
+        party_cards = card_snap.get("party_cards") or []
+        if party_cards:
+            p_str = " / ".join(f"{p['name']}(★{p['star']} ATK:{p['atk']})" for p in party_cards)
+            lines.append(f"当前出战阵容：{p_str}")
+        if persistent_dir:
+            lines.append(f"玩家常驻偏好：{persistent_dir}")
+        lines.append("候选卡牌：")
+        for c in candidates:
+            sk_parts = []
+            for sk in c.get("skills") or []:
+                sk_parts.append(f"{sk['name']}[{sk['kind']} {sk['cost_ap']}AP]:{sk['desc'][:36]}")
+            sk_str = " ; ".join(sk_parts) if sk_parts else "无技能详情"
+            ev_str = f" [{c['on_get_event']}]" if c.get("on_get_event") else ""
+            lines.append(
+                f"  - index={c['index']} | {c['name']} ({c['card_type']} / {c['rare_type']} / {c['get_state']}{ev_str} | "
+                f"★{c['star']} 持有{c['count']} | HP:{c['hp']} ATK:{c['atk']}) | 技能: {sk_str}"
+            )
+        prompt_text = "\n".join(lines)
+
+        rec_idx = valid_indices[0]
+        reasoning = ""
+        cost_usd = 0.0
+        advise_fn = getattr(self.llm_client, "advise_card_pick", None) if self.llm_client else None
+        if self.llm_client is not None and self.llm_client.is_configured() and callable(advise_fn):
+            try:
+                model_used = self.router.fast_model
+                rec_idx, reasoning, usage = advise_fn(
+                    card_context=prompt_text,
+                    valid_indices=valid_indices,
+                    model=model_used,
+                    game_rules=self.adapter.get_game_rules(),
+                )
+                if usage is not None:
+                    cost_usd = self.usage_tracker.record(model_used, usage)
+            except Exception as err:
+                reasoning = f"（选卡分析调用失败：{err}）"
+        else:
+            # Offline heuristic advisor when LLM is not configured
+            def _score(c: Dict[str, Any]) -> tuple[int, int, int]:
+                rare_s = {"UltraRare": 3, "Rare": 2}.get(str(c.get("rare_type")), 1)
+                new_s = 2 if "新卡" in str(c.get("get_state")) else 1
+                return (rare_s, new_s, int(c.get("atk", 0)))
+
+            best = max(candidates, key=_score)
+            rec_idx = int(best["index"])
+            reasoning = f"离线建议：优先考虑 {best['rare_type']} / {best['get_state']}（ATK {best.get('atk', 0)}）。"
+
+        rec_card = next((c for c in candidates if int(c["index"]) == rec_idx), candidates[0])
+        auto_picked = False
+        if auto_pick_enabled:
+            exec_fn = getattr(self.adapter, "execute_card_pick", None)
+            if callable(exec_fn):
+                auto_picked = bool(exec_fn(seq, rec_idx))
+
+        advice = {
+            "seq": seq,
+            "recommended_index": rec_idx,
+            "recommended_name": rec_card.get("name", f"#{rec_idx + 1}"),
+            "reasoning": reasoning,
+            "auto_picked": auto_picked,
+            "remaining_picks": int(card_snap.get("remaining_picks", 1)),
+            "candidates": [
+                {
+                    "index": int(c["index"]),
+                    "name": c.get("name", ""),
+                    "rare_type": c.get("rare_type", ""),
+                    "get_state": c.get("get_state", ""),
+                    "star": int(c.get("star", 0)),
+                }
+                for c in candidates
+            ],
+            "cost_usd": round(cost_usd, 6),
+        }
+        with self._lock:
+            self.last_card_advice = advice
+        if self.on_card_advice is not None:
+            self.on_card_advice(advice)
+        return advice
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -526,6 +638,7 @@ class BattleEngine:
                 "paused": self._paused,
                 "halt_reason": self.halt_reason,
                 "enable_post_battle_review": self.config.enable_post_battle_review,
+                "enable_auto_pick_card": self.config.enable_auto_pick_card,
                 "directives": {
                     "persistent": self._persistent_directive,
                     "one_turn_queue": list(self._one_turn_directives),
@@ -533,6 +646,7 @@ class BattleEngine:
                 "state": state_dict,
                 "recent_steps": list(self._recent_step_feed),
                 "last_review": review_dict,
+                "last_card_advice": dict(self.last_card_advice) if self.last_card_advice is not None else None,
                 "usage_summary": self.usage_tracker.format_summary(),
             }
 
@@ -678,6 +792,8 @@ class BattleEngine:
                     active_battle_had_steps = False
                 elif not animating:
                     active_battle_had_steps = False
+                if wait_when_idle:
+                    self.poll_card_selection()
                 if not wait_when_idle:
                     break
                 sleep_fn(self.config.poll_interval_seconds)

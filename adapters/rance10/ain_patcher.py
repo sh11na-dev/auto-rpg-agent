@@ -76,7 +76,7 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnFrame"
+PATCH_MARKER_FUNC = "AutoRPG_DumpCardSelect"
 
 
 @dataclass
@@ -278,6 +278,14 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_LOG = s_idx("LOG\t")
     S_IDLE = s_idx("IDLE\t")
     S_END = s_idx("END\n")
+    S_CARD_TMP = s_idx("card_select.tmp")
+    S_CARD_FILE = s_idx("card_select.r10")
+    S_CARD_CMD = s_idx("card_command.r10")
+    S_CARD_HDR = s_idx("CARD_HEADER\t")
+    S_CARD_CAND = s_idx("CAND\t")
+    S_CARD_SKILL = s_idx("CAND_SKILL\t")
+    S_PARTY_CARD = s_idx("PARTY_CARD\t")
+    S_CARD_IDLE = s_idx("CARD_IDLE\t")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -286,8 +294,14 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_SEQ = orig_glob_count + 2
     G_TICK = orig_glob_count + 3
     G_DIR = orig_glob_count + 4
+    G_GETCARD = orig_glob_count + 5
+    G_CARD_WAIT = orig_glob_count + 6
+    G_CARD_SEQ = orig_glob_count + 7
+    G_CARD_TICK = orig_glob_count + 8
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
+    ST_SCENE_GETCARD = sym.st("SceneGetCard")
+    ST_GETCARD_VIEW = sym.st("GetCardView")
     ST_BATTLE_PLAYER = sym.st("BattlePlayer")
     ST_COMMON_STATUS = sym.st("CommonStatus")
     ST_ACTION_POINT = sym.st("ActionPoint")
@@ -319,6 +333,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_seq", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_tick", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_dir", AinType(AIN_STRING, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_getcard", AinType(AIN_REF_STRUCT, ST_SCENE_GETCARD, 0), -1, enc),
+            _pack_global_var("g_autorpg_card_waiting", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_card_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_card_tick", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -401,6 +419,23 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     FN_CARD_VIEW_NAME = sym.fn("PlayerCard@ViewName::get", nr_args=0)
     FN_CARD_ATK = sym.fn("PlayerCard@Atk::get", nr_args=0)
+    FN_CARD_TOTAL_HP = sym.fn("PlayerCard@GetTotalHp", nr_args=0)
+    FN_CARD_TOTAL_ATK = sym.fn("PlayerCard@GetTotalAtk", nr_args=0)
+    FN_CARD_STAR = sym.fn("PlayerCard@GetStar", nr_args=0)
+    FN_CARD_COUNT = sym.fn("PlayerCard@Count::get", nr_args=0)
+    FN_CARD_ORG_ID = sym.fn("PlayerCard@OrganizationId::get", nr_args=0)
+    FN_CARD_TYPE_STR = sym.fn("PlayerCard@GetTypeString", nr_args=0)
+    FN_CARD_EVENT_STR = sym.fn("PlayerCard@GetOnGetEventTypeString", nr_args=0)
+    FN_CARD_SKILLS = sym.fn("PlayerCard@Skills::get", nr_args=0)
+    FN_SKILL_COST_AP = sym.fn("PlayerSkill@CostAp::get", nr_args=0)
+
+    FN_SGC_CTOR = sym.fn("SceneGetCard@0", nr_args=4)
+    FN_SGC_INIT2 = sym.fn("SceneGetCard@2", nr_args=0)
+    FN_GCVC_FADEIN = sym.fn("GetCardViewCollection@FadeIn", nr_args=0)
+    FN_GCVC_ONCLICK = sym.fn("GetCardViewCollection@OnClick", nr_args=1)
+    FN_GCV_SET_SEL = sym.fn("GetCardView@SetSelectable", nr_args=0)
+    FN_RARE_STR = sym.fn("RareType@String", nr_args=1)
+    FN_GCTYPE_STR = sym.fn("GetCardType@String", nr_args=1)
 
     FN_SKILL_ID = sym.fn("PlayerSkill@Id::get", nr_args=0)
     FN_SKILL_NAME = sym.fn("PlayerSkill@Name::get", nr_args=0)
@@ -461,6 +496,17 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_BLL_LOGS = sym.member("BattleLogLine", "Logs")
     M_BL_TEXT = sym.member("BattleLog", "m_text")
 
+    M_SGC_VIEW = sym.member("SceneGetCard", "m_view")
+    M_SGC_BOXTYPE = sym.member("SceneGetCard", "m_cardBoxType")
+    M_SGC_STACK = sym.member("SceneGetCard", "m_sceneStack")
+    M_SGC_COUNT = sym.member("SceneGetCard", "m_count")
+    M_SGC_SELECTED = sym.member("SceneGetCard", "m_selected")
+    M_GCVC_VIEWS = sym.member("GetCardViewCollection", "m_cardView")
+    M_GCVC_CLICKED = sym.member("GetCardViewCollection", "m_isClicked")
+    M_GCV_CARD = sym.member("GetCardView", "m_card")
+    M_GCV_RARE = sym.member("GetCardView", "m_rareType")
+    M_GCV_TYPE = sym.member("GetCardView", "m_type")
+
     # ---- New function indices ----
     orig_fn_count = len(ain.functions)
     FN_INT_STR = orig_fn_count + 0
@@ -471,6 +517,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_DUMP_STATE = orig_fn_count + 5
     FN_ON_SEL = orig_fn_count + 6
     FN_ON_FRAME = orig_fn_count + 7
+    FN_WRITE_CARD_IDLE = orig_fn_count + 8
+    FN_ON_CARD_ENTER = orig_fn_count + 9
+    FN_DUMP_CARD = orig_fn_count + 10
+    FN_ON_CARD_READY = orig_fn_count + 11
+    FN_ON_CARD_BUSY = orig_fn_count + 12
+    FN_ON_CARD_FRAME = orig_fn_count + 13
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -1500,10 +1552,493 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     clear_ref_g(G_BATTLE)
     cb.emit(OP_CALLFUNC, FN_WRITE_IDLE)
     cb.label("fr_ret")
+    cb.emit(OP_CALLFUNC, FN_ON_CARD_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, frame_locals, enc)
+        _pack_func_entry(addr_frame, "AutoRPG_OnFrame", AinType(AIN_VOID, -1, 0), 0, frame_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 8: AutoRPG_WriteCardIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_CARD_IDLE)
+    addr_card_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CARD_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "cidle_done")
+    tf_write_s(S_CARD_IDLE)
+    tf_write_int(lambda: load_g(G_CARD_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CARD_FILE)
+    push_dir_plus(S_CARD_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("cidle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_CARD_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_card_idle, "AutoRPG_WriteCardIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 9: AutoRPG_OnCardEnter() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_CARD_ENTER)
+    addr_card_enter = cb.pc
+    set_g_int(G_CARD_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_CARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CARD_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_WRITE_CARD_IDLE)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_CARD_ENTER)
+    func_entries.append(
+        _pack_func_entry(addr_card_enter, "AutoRPG_OnCardEnter", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 10: AutoRPG_DumpCardSelect() -> void
+    # =========================================================================
+    card_dump_locals = [
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                                 # 0
+        _VarSpec("j", AinType(AIN_INT, -1, 0)),                                                 # 1
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                                 # 2
+        _VarSpec("m", AinType(AIN_INT, -1, 0)),                                                 # 3
+        _VarSpec("skip", AinType(AIN_INT, -1, 0)),                                              # 4
+        _VarSpec("r_cv", AinType(AIN_REF_STRUCT, ST_GETCARD_VIEW, 0)),                          # 5
+        _VarSpec("r_card", AinType(AIN_REF_STRUCT, ST_PLAYER_CARD, 0)),                         # 6
+        _VarSpec("r_skarr", AinType(80, -1, 1, AinType(AIN_REF_STRUCT, ST_PLAYER_SKILL, 0))),   # 7
+        _VarSpec("r_sk", AinType(AIN_REF_STRUCT, ST_PLAYER_SKILL, 0)),                          # 8
+        _VarSpec("r_ldr", AinType(AIN_REF_STRUCT, ST_LEADER_CARD, 0)),                          # 9
+    ]
+    C_I, C_J, C_N, C_M, C_SKIP = 0, 1, 2, 3, 4
+    C_CV, C_CARD, C_SKARR, C_SK, C_LDR = 5, 6, 7, 8, 9
+
+    cb.emit(OP_FUNC, FN_DUMP_CARD)
+    addr_dump_card = cb.pc
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cdump_exit")
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CARD_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "cdump_exit")
+
+    # CARD_HEADER\t<seq>\t<remaining_picks>\t<total_picks>\t<box_type>\t<party_rank>\n
+    tf_write_s(S_CARD_HDR)
+    tf_write_int(lambda: load_g(G_CARD_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(
+        lambda: (
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_COUNT),
+            cb.emit(OP_REF),
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_SELECTED),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT),
+            cb.emit(OP_SUB),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: (load_g(G_GETCARD), cb.emit(OP_PUSH, M_SGC_COUNT), cb.emit(OP_REF)))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: (load_g(G_GETCARD), cb.emit(OP_PUSH, M_SGC_BOXTYPE), cb.emit(OP_REF)))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: (load_g(G_COMMON_PARAM), cb.emit(OP_PUSH, M_PCP_RANK), cb.emit(OP_REF)))
+    tf_write_s(S_NL)
+
+    # Current party summary so AI understands roster synergy
+    set_l_int(C_N, lambda: emit_method0_on_g(G_PARTY, FN_PARTY_AVAIL_CNT))
+    set_l_int(C_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("cp_loop")
+    load_l(C_I)
+    load_l(C_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "cp_end")
+    store_owned_ref_l(
+        C_LDR,
+        lambda: (load_g(G_PARTY), cb.emit(OP_PUSH, FN_PARTY_GET_LEADER), load_l(C_I), cb.emit(OP_CALLMETHOD, 1)),
+    )
+    load_l(C_LDR)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cp_next")
+    emit_method0_on_l(C_LDR, FN_LEADER_IS_EXIST)
+    cb.emit_jump(OP_IFZ, "cp_next")
+    store_owned_ref_l(C_CARD, lambda: emit_method0_on_l(C_LDR, FN_LEADER_CARD_INST))
+    load_l(C_CARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cp_next")
+    tf_write_s(S_PARTY_CARD)
+    tf_write_clean(lambda: emit_method0_on_l(C_CARD, FN_CARD_VIEW_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_TOTAL_ATK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_TOTAL_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_STAR))
+    tf_write_s(S_NL)
+    cb.label("cp_next")
+    clear_ref_l(C_CARD)
+    clear_ref_l(C_LDR)
+    set_l_int(C_I, lambda: (load_l(C_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "cp_loop")
+    cb.label("cp_end")
+
+    # Candidate cards in g_autorpg_getcard.m_view.m_cardView
+    set_l_int(
+        C_N,
+        lambda: (
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_GCVC_VIEWS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    set_l_int(C_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("cand_loop")
+    load_l(C_I)
+    load_l(C_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "cand_end")
+
+    # Check if i is already in m_selected (for 2-card pick bonus)
+    set_l_int(C_SKIP, lambda: cb.emit(OP_PUSH, 0))
+    set_l_int(
+        C_M,
+        lambda: (
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_SELECTED),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT),
+        ),
+    )
+    set_l_int(C_J, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("sel_chk_loop")
+    load_l(C_J)
+    load_l(C_M)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "sel_chk_end")
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, M_SGC_SELECTED)
+    cb.emit(OP_REF)
+    load_l(C_J)
+    cb.emit(OP_REF)
+    load_l(C_I)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "sel_chk_next")
+    set_l_int(C_SKIP, lambda: cb.emit(OP_PUSH, 1))
+    cb.label("sel_chk_next")
+    set_l_int(C_J, lambda: (load_l(C_J), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "sel_chk_loop")
+    cb.label("sel_chk_end")
+
+    load_l(C_SKIP)
+    cb.emit_jump(OP_IFNZ, "cand_next")
+
+    store_owned_ref_l(
+        C_CV,
+        lambda: (
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_GCVC_VIEWS),
+            cb.emit(OP_REF),
+            load_l(C_I),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(C_CV)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cand_next")
+
+    # C_CARD = cv.m_card (borrowed member ref -> SP_INC when storing into local)
+    cb.emit(OP_PUSHLOCALPAGE)
+    cb.emit(OP_PUSH, C_CARD)
+    cb.emit(OP_DUP2)
+    cb.emit(OP_REF)
+    emit_member_on_l(C_CV, M_GCV_CARD)
+    cb.emit(OP_SWAP)
+    cb.emit(OP_DELETE)
+    cb.emit(OP_ASSIGN)
+    cb.emit(OP_SP_INC)
+
+    load_l(C_CARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cand_next")
+
+    # CAND\t<idx>\t<name>\t<type_str>\t<rare_str>\t<get_state_str>\t<star>\t<count>\t<org_id>\t<hp>\t<atk>\t<event_str>\n
+    tf_write_s(S_CARD_CAND)
+    tf_write_int(lambda: load_l(C_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(C_CARD, FN_CARD_VIEW_NAME))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(C_CARD, FN_CARD_TYPE_STR))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: (emit_member_on_l(C_CV, M_GCV_RARE), cb.emit(OP_CALLFUNC, FN_RARE_STR)))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: (emit_member_on_l(C_CV, M_GCV_TYPE), cb.emit(OP_CALLFUNC, FN_GCTYPE_STR)))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_STAR))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_COUNT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_ORG_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_TOTAL_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_CARD, FN_CARD_TOTAL_ATK))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(C_CARD, FN_CARD_EVENT_STR))
+    tf_write_s(S_NL)
+
+    # Skills on this candidate card
+    store_owned_ref_l(C_SKARR, lambda: emit_method0_on_l(C_CARD, FN_CARD_SKILLS))
+    set_l_int(C_M, lambda: (load_l(C_SKARR), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)))
+    set_l_int(C_J, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("csk_loop")
+    load_l(C_J)
+    load_l(C_M)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "csk_end")
+    store_owned_ref_l(
+        C_SK,
+        lambda: (load_l(C_SKARR), load_l(C_J), cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT)),
+    )
+    load_l(C_SK)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csk_next")
+    # CAND_SKILL\t<cand_idx>\t<sk_name>\t<cost_ap>\t<sk_kind>\t<sk_desc>\n
+    tf_write_s(S_CARD_SKILL)
+    tf_write_int(lambda: load_l(C_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(C_SK, FN_SKILL_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_SK, FN_SKILL_COST_AP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(C_SK, FN_SKILL_KIND))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(C_SK, FN_SKILL_DESC))
+    tf_write_s(S_NL)
+    cb.label("csk_next")
+    clear_ref_l(C_SK)
+    set_l_int(C_J, lambda: (load_l(C_J), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "csk_loop")
+    cb.label("csk_end")
+    clear_ref_l(C_SKARR)
+
+    cb.label("cand_next")
+    clear_ref_l(C_CARD)
+    clear_ref_l(C_CV)
+    set_l_int(C_I, lambda: (load_l(C_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "cand_loop")
+    cb.label("cand_end")
+
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CARD_FILE)
+    push_dir_plus(S_CARD_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+
+    cb.label("cdump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_CARD)
+    func_entries.append(
+        _pack_func_entry(addr_dump_card, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, card_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 11: AutoRPG_OnCardReady() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_CARD_READY)
+    addr_card_ready = cb.pc
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cready_done")
+    set_g_int(G_CARD_SEQ, lambda: (load_g(G_CARD_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CARD_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_DUMP_CARD)
+    set_g_int(G_CARD_WAIT, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_CARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("cready_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_CARD_READY)
+    func_entries.append(
+        _pack_func_entry(addr_card_ready, "AutoRPG_OnCardReady", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 12: AutoRPG_OnCardBusy() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_CARD_BUSY)
+    addr_card_busy = cb.pc
+    set_g_int(G_CARD_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_CARD_IDLE)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_CARD_BUSY)
+    func_entries.append(
+        _pack_func_entry(addr_card_busy, "AutoRPG_OnCardBusy", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 13: AutoRPG_OnCardFrame() -> void
+    # =========================================================================
+    cframe_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("c_pick", AinType(AIN_INT, -1, 0)),                                    # 3
+        _VarSpec("n_cards", AinType(AIN_INT, -1, 0)),                                   # 4
+    ]
+    CF_TEXT, CF_LINES, CF_SEQ, CF_PICK, CF_NCARDS = 0, 1, 2, 3, 4
+
+    cb.emit(OP_FUNC, FN_ON_CARD_FRAME)
+    addr_card_frame = cb.pc
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+
+    # Check SceneGetCard.m_sceneStack.IsFinish
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, M_SGC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "cfr_abort")
+
+    load_g(G_CARD_WAIT)
+    cb.emit_jump(OP_IFZ, "cfr_ret")
+
+    # Yield if user opened card detail popup or menu (SceneStack not active)
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, M_SGC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "cfr_ret")
+
+    # Skip if already clicked
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, M_SGC_VIEW)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, M_GCVC_CLICKED)
+    cb.emit(OP_REF)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+
+    # Poll every 6 frames
+    set_g_int(G_CARD_TICK, lambda: (load_g(G_CARD_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_CARD_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+    set_g_int(G_CARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    push_dir_plus(S_CARD_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "cfr_ret")
+
+    set_l_str(CF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_CARD_CMD)
+    load_l(CF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CARD_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(CF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(CF_LINES)
+    load_l(CF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(CF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+
+    set_l_int(
+        CF_SEQ,
+        lambda: (load_l(CF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        CF_PICK,
+        lambda: (load_l(CF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+
+    load_l(CF_SEQ)
+    load_g(G_CARD_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+
+    set_l_int(
+        CF_NCARDS,
+        lambda: (
+            load_g(G_GETCARD),
+            cb.emit(OP_PUSH, M_SGC_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_GCVC_VIEWS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    load_l(CF_PICK)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+    load_l(CF_PICK)
+    load_l(CF_NCARDS)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFNZ, "cfr_ret")
+
+    set_g_int(G_CARD_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_CARD_IDLE)
+
+    # Trigger native GetCardViewCollection@OnClick(pick_index)
+    load_g(G_GETCARD)
+    cb.emit(OP_PUSH, M_SGC_VIEW)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_GCVC_ONCLICK)
+    load_l(CF_PICK)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("cfr_abort")
+    set_g_int(G_CARD_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    clear_ref_g(G_GETCARD)
+    cb.emit(OP_CALLFUNC, FN_WRITE_CARD_IDLE)
+    cb.label("cfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_CARD_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_card_frame, "AutoRPG_OnCardFrame", AinType(AIN_VOID, -1, 0), 0, cframe_locals, enc)
     )
 
     # =========================================================================
@@ -1563,11 +2098,92 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_FRAME)
     cb.emit(OP_JUMP, upd_patch_addr + 6)
 
-    # Finalize appended code & apply the three 6-byte JUMP patches
+    # 4. SceneGetCard@0 prologue (`CALLMETHOD 0` calling SceneGetCard@2 at +8)
+    sgc0_addr = ain.functions[FN_SGC_CTOR].address
+    expected_sgc0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SGC_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[sgc0_addr : sgc0_addr + 14]) != expected_sgc0:
+        raise ValueError(f"Unexpected SceneGetCard@0 prologue at 0x{sgc0_addr:x}")
+    sgc0_patch_addr = sgc0_addr + 8
+    tramp_sgc0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_GETCARD, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    cb.emit(OP_CALLFUNC, FN_ON_CARD_ENTER)
+    cb.emit(OP_JUMP, sgc0_addr + 14)
+
+    # 5. GetCardViewCollection@<lambda calling GetCardView@SetSelectable> tail
+    #    Tail: PUSH -1 (6B); ASSIGN (2B); POP (2B); RETURN (2B)
+    expected_tail_neg1 = (
+        struct.pack("<Hi", OP_PUSH, -1)
+        + struct.pack("<HHH", OP_ASSIGN, OP_POP, OP_RETURN)
+    )
+    sel_lambda_fn = None
+    push_set_sel = struct.pack("<Hi", OP_PUSH, FN_GCV_SET_SEL)
+    for fn in ain.functions:
+        if fn.name.startswith("GetCardViewCollection@<lambda"):
+            chunk = bytes(orig_code[fn.address : min(fn.address + 320, orig_code_len)])
+            if push_set_sel in chunk:
+                sel_lambda_fn = fn
+                break
+    if sel_lambda_fn is None:
+        raise ValueError("Could not locate GetCardViewCollection SetSelectable lambda")
+    c_ready1_patch = -1
+    for off in range(sel_lambda_fn.address, min(sel_lambda_fn.address + 320, orig_code_len - 12)):
+        if bytes(orig_code[off : off + 12]) == expected_tail_neg1:
+            c_ready1_patch = off
+            break
+    if c_ready1_patch == -1:
+        raise ValueError("Could not locate SetSelectable lambda tail PUSH -1; ASSIGN; POP; RETURN")
+    tramp_card_ready1 = cb.pc
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_ASSIGN)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_ON_CARD_READY)
+    cb.emit(OP_JUMP, c_ready1_patch + 10)  # original RETURN
+
+    # 6. GetCardViewCollection@FadeIn tail (for 2-card pick bonus)
+    fade_addr = ain.functions[FN_GCVC_FADEIN].address
+    c_ready2_patch = -1
+    for off in range(fade_addr, min(fade_addr + 350, orig_code_len - 12)):
+        if bytes(orig_code[off : off + 12]) == expected_tail_neg1:
+            c_ready2_patch = off
+            break
+    if c_ready2_patch == -1:
+        raise ValueError("Could not locate GetCardViewCollection@FadeIn tail")
+    tramp_card_ready2 = cb.pc
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_ASSIGN)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_ON_CARD_READY)
+    cb.emit(OP_JUMP, c_ready2_patch + 10)  # original RETURN
+
+    # 7. GetCardViewCollection@OnClick tail (`CALLMETHOD 2; RETURN`)
+    gcvc_click_addr = ain.functions[FN_GCVC_ONCLICK].address
+    expected_click_tail = struct.pack("<Hi", OP_CALLMETHOD, 2) + struct.pack("<H", OP_RETURN)
+    c_click_patch = -1
+    for off in range(gcvc_click_addr, min(gcvc_click_addr + 450, orig_code_len - 8)):
+        if bytes(orig_code[off : off + 8]) == expected_click_tail:
+            c_click_patch = off
+            break
+    if c_click_patch == -1:
+        raise ValueError("Could not locate GetCardViewCollection@OnClick tail CALLMETHOD 2; RETURN")
+    tramp_card_click = cb.pc
+    cb.emit(OP_CALLMETHOD, 2)
+    cb.emit(OP_CALLFUNC, FN_ON_CARD_BUSY)
+    cb.emit(OP_JUMP, c_click_patch + 6)  # original RETURN
+
+    # Finalize appended code & apply all 7 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
     struct.pack_into("<Hi", orig_code, upd_patch_addr, OP_JUMP, tramp_upd)
+    struct.pack_into("<Hi", orig_code, sgc0_patch_addr, OP_JUMP, tramp_sgc0)
+    struct.pack_into("<Hi", orig_code, c_ready1_patch, OP_JUMP, tramp_card_ready1)
+    struct.pack_into("<Hi", orig_code, c_ready2_patch, OP_JUMP, tramp_card_ready2)
+    struct.pack_into("<Hi", orig_code, c_click_patch, OP_JUMP, tramp_card_click)
     new_code = bytes(orig_code) + appended_code
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
@@ -1585,7 +2201,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 5)
+        + struct.pack("<i", old_glob_cnt + 9)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -1622,18 +2238,22 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 5:
+    if len(verified.globals) != old_glob_cnt + 9:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 5,
+        "added_globals": 9,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {
-            "SceneBattle@0": hex(sb0_addr),
+            "SceneBattle@0": hex(sb0_patch_addr),
             "BattleSkillSelector@SetControlEnable": hex(sel_patch_addr),
             "view::Update": hex(upd_patch_addr),
+            "SceneGetCard@0": hex(sgc0_patch_addr),
+            "GetCardViewCollection@SetSelectableLambda": hex(c_ready1_patch),
+            "GetCardViewCollection@FadeIn": hex(c_ready2_patch),
+            "GetCardViewCollection@OnClick": hex(c_click_patch),
         },
     }

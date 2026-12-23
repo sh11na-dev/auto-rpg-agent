@@ -72,6 +72,7 @@ class TacticalOverlayWindow:
         self._drag_y = 0
         self._rendered_step_count = -1
         self._rendered_review_id: Optional[str] = None
+        self._rendered_card_seq: Optional[int] = None
 
         self.root = tk.Tk()
         self.root.title("AutoRPG-Agent Overlay")
@@ -97,6 +98,7 @@ class TacticalOverlayWindow:
 
         self._persistent_var = tk.BooleanVar(value=False)
         self._review_var = tk.BooleanVar(value=bool(engine.config.enable_post_battle_review))
+        self._auto_pick_var = tk.BooleanVar(value=bool(engine.config.enable_auto_pick_card))
 
         self._build_ui()
         self._win32_hwnd: Optional[int] = None
@@ -228,7 +230,7 @@ class TacticalOverlayWindow:
 
         review_chk = tk.Checkbutton(
             meta_bar,
-            text="战后复盘",
+            text="复盘",
             variable=self._review_var,
             command=self._on_toggle_review,
             bg=self.CARD_BG,
@@ -241,6 +243,22 @@ class TacticalOverlayWindow:
             highlightthickness=0,
         )
         review_chk.pack(side=tk.RIGHT)
+
+        auto_pick_chk = tk.Checkbutton(
+            meta_bar,
+            text="自动选卡",
+            variable=self._auto_pick_var,
+            command=self._on_toggle_auto_pick,
+            bg=self.CARD_BG,
+            fg=self.WARN,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD_BG,
+            activeforeground=self.WARN,
+            font=self._font_small,
+            bd=0,
+            highlightthickness=0,
+        )
+        auto_pick_chk.pack(side=tk.RIGHT, padx=(0, 6))
 
         # Live AI commentary & review text feed
         feed_frame = tk.Frame(self._body, bg=self.BG)
@@ -267,6 +285,7 @@ class TacticalOverlayWindow:
         self._feed.tag_configure("body", foreground=self.TEXT, font=self._font_body)
         self._feed.tag_configure("muted", foreground=self.MUTED, font=self._font_small)
         self._feed.tag_configure("review_title", foreground=self.REVIEW, font=self._font_header)
+        self._feed.tag_configure("card_title", foreground=self.WARN, font=self._font_header)
         self._feed.tag_configure("halt", foreground=self.DANGER, font=self._font_header)
 
         # Active directive banner
@@ -370,6 +389,9 @@ class TacticalOverlayWindow:
     def _on_toggle_review(self) -> None:
         self.engine.set_post_battle_review_enabled(bool(self._review_var.get()))
 
+    def _on_toggle_auto_pick(self) -> None:
+        self.engine.set_auto_pick_card_enabled(bool(self._auto_pick_var.get()))
+
     def _on_send_directive(self) -> None:
         text = self._entry.get().strip()
         if not text:
@@ -391,6 +413,7 @@ class TacticalOverlayWindow:
         self._dot_label.configure(fg=self.WARN if paused else self.OK)
         self._pause_btn.configure(text="继续" if paused else "暂停")
         self._review_var.set(bool(snap.get("enable_post_battle_review")))
+        self._auto_pick_var.set(bool(snap.get("enable_auto_pick_card")))
 
         st = snap.get("state")
         if st:
@@ -412,15 +435,23 @@ class TacticalOverlayWindow:
         steps = snap.get("recent_steps") or []
         last_rev = snap.get("last_review")
         rev_key = f"{last_rev['battle_id']}:{last_rev['steps']}" if last_rev else None
+        card_adv = snap.get("last_card_advice")
+        card_key = int(card_adv["seq"]) if card_adv else None
         halt_reason = snap.get("halt_reason")
 
-        if len(steps) != self._rendered_step_count or rev_key != self._rendered_review_id or halt_reason:
+        if (
+            len(steps) != self._rendered_step_count
+            or rev_key != self._rendered_review_id
+            or card_key != self._rendered_card_seq
+            or halt_reason
+        ):
             self._rendered_step_count = len(steps)
             self._rendered_review_id = rev_key
+            self._rendered_card_seq = card_key
             self._feed.configure(state=tk.NORMAL)
             self._feed.delete("1.0", tk.END)
 
-            if not steps and not last_rev:
+            if not steps and not last_rev and not card_adv:
                 self._feed.insert(
                     tk.END,
                     "进入战斗后这里会实时滚动 AI 的出牌与吐槽。\n下方输入框可随时下达临时/常驻战术指令。\n",
@@ -440,6 +471,22 @@ class TacticalOverlayWindow:
                     "review_title",
                 )
                 self._feed.insert(tk.END, f"{last_rev['summary_text']}\n", "body")
+
+            if card_adv:
+                mode_lbl = "已自动选卡" if card_adv.get("auto_picked") else "选卡建议(请手动点选)"
+                cands = card_adv.get("candidates") or []
+                cand_line = " | ".join(
+                    f"[{c['index'] + 1}]{c['name']}({c['get_state']})" for c in cands
+                )
+                self._feed.insert(
+                    tk.END,
+                    f"\n◆ 战后宝箱 · {mode_lbl} → [{int(card_adv['recommended_index']) + 1}] {card_adv['recommended_name']}\n",
+                    "card_title",
+                )
+                if cand_line:
+                    self._feed.insert(tk.END, f"  候选: {cand_line}\n", "muted")
+                if card_adv.get("reasoning"):
+                    self._feed.insert(tk.END, f"  {card_adv['reasoning']}\n", "body")
 
             if halt_reason:
                 self._feed.insert(tk.END, f"\n⚠ 熔断暂停: {halt_reason}\n", "halt")

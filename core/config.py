@@ -50,6 +50,8 @@ class EngineConfig(BaseModel):
     max_session_tokens: Optional[int] = Field(default=None, ge=100)
     max_session_cost_usd: Optional[float] = Field(default=1.0, gt=0.0)
     enable_post_battle_review: bool = False
+    # Post-battle card selection: False = read-only advisor in HUD (default); True = auto-click selected card
+    enable_auto_pick_card: bool = False
 
 
 class RuntimeConfig(BaseModel):

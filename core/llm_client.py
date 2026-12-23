@@ -251,6 +251,38 @@ class OpenAICompatibleLLMClient:
         usage = _extract_usage(response, prompt_fallback, text)
         return text, usage
 
+    def advise_card_pick(
+        self,
+        card_context: str,
+        valid_indices: List[int],
+        model: str,
+        game_rules: str = "",
+    ) -> Tuple[int, str, TokenUsage]:
+        """Recommend the best post-battle reward card index with concise Chinese reasoning."""
+        from pydantic import BaseModel as _BaseModel
+
+        class _CardPickChoice(_BaseModel):
+            recommended_index: int
+            reasoning: str
+
+        sys_prompt = (
+            "你是《兰斯 10》战后宝箱选卡顾问。"
+            "请结合稀有度（UltraRare/Rare > Normal）、是否新卡（首次获得新卡可扩充战术池或触发事件，已有卡可升星提升基础数值）、"
+            "卡牌技能实用性（0费连击、破盾、异常、高倍率输出、回复/支援被动）以及玩家当前阵容与常驻指令，选出最值得拿的一张卡。\n"
+            f"你必须严格输出 JSON 对象 {{\"recommended_index\": <整数>, \"reasoning\": \"<1-2句简短自然的中文理由>\"}}，"
+            f"其中 recommended_index 必须是以下合法候选编号之一：{valid_indices}。"
+        )
+        if game_rules:
+            sys_prompt += f"\n背景规则：{game_rules}"
+
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": card_context},
+        ]
+        parsed, usage = self._invoke_structured(model=model, messages=messages, schema_cls=_CardPickChoice)
+        idx = parsed.recommended_index if parsed.recommended_index in valid_indices else valid_indices[0]
+        return idx, parsed.reasoning.strip(), usage
+
     def _invoke_structured(
         self,
         model: str,

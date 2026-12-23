@@ -91,6 +91,36 @@ def render_card_advice(advice: dict) -> None:
     )
 
 
+def render_map_alert(alert: dict) -> None:
+    """Display a prominent route-choice request when encountering a map fork."""
+    opts = " | ".join(f"[{i + 1}] {o}" for i, o in enumerate(alert.get("options") or []))
+    loc = " · ".join(x for x in (alert.get("quest_name"), alert.get("place_name")) if x)
+    console.print(
+        Panel(
+            f"[bold yellow]遇到岔路，请求玩家在游戏内选路！[/] ({loc or '副本探索'})\n"
+            f"[bold cyan]可选路线:[/] {opts}",
+            title="🧭 请求选路",
+            border_style="yellow",
+        )
+    )
+
+
+def render_party_advice(advice: dict) -> None:
+    """Display PartyBonus & Party Formation recommendation or applied changes."""
+    mode = "已自动应用" if advice.get("applied") else "仅建议（勾选自动配队/加成生效）"
+    changes = " ; ".join(
+        [*(advice.get("bonus_changes") or []), *(advice.get("party_changes") or [])]
+    )
+    console.print(
+        Panel(
+            f"[bold green]方案 ({mode}):[/] {changes}\n"
+            f"[bold cyan]理由:[/] {advice.get('reasoning', '')}",
+            title="📋 部队加成 / 编队军师",
+            border_style="green",
+        )
+    )
+
+
 def render_step(state: BattleState, result: StepResult) -> None:
     """Display a clean battle snapshot + AI action summary in the terminal."""
     ally_summary = " | ".join(
@@ -320,6 +350,8 @@ def cli(argv: Optional[list[str]] = None) -> int:
         on_step=render_step,
         on_review=render_review,
         on_card_advice=render_card_advice,
+        on_map_alert=render_map_alert,
+        on_party_advice=render_party_advice,
     )
 
     console_server = None

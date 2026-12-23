@@ -330,6 +330,51 @@ class OpenAICompatibleLLMClient:
         idx = parsed.recommended_index if parsed.recommended_index in valid_indices else valid_indices[0]
         return idx, parsed.reasoning.strip(), usage
 
+    def advise_party_and_bonuses(
+        self,
+        party_context: str,
+        valid_bonus_indices: List[int],
+        valid_card_ids: List[str],
+        avail_slots: int,
+        bonus_avail_pts: int,
+        model: str,
+        game_rules: str = "",
+    ) -> Tuple[List[int], List[int], List[str], str, TokenUsage]:
+        """Recommend PartyBonus toggles and optimal Leader card lineup (respecting 1-card-per-faction rule)."""
+        from pydantic import BaseModel as _BaseModel, Field as _Field
+
+        class _PartyPlan(_BaseModel):
+            enable_bonus_indices: List[int] = _Field(default_factory=list)
+            disable_bonus_indices: List[int] = _Field(default_factory=list)
+            desired_card_ids: List[str] = _Field(default_factory=list)
+            reasoning: str
+
+        sys_prompt = (
+            "你是《兰斯 10》部队加成与出战编队军师。请根据当前副本有利属性、已解锁部队加成与可用点数、当前阵容和卡池，给出最优调整：\n"
+            "1. 部队加成规则：若有未使用点数（bonus_avail_pts > 0），优先开启高收益加成（例如『部队人数+1』扩充出战位、『全灭追击』提高超杀宝箱率、攻击/物理/魔法/寻宝/稀有运/防御等）。"
+            "仅填写需要新开启的编号到 enable_bonus_indices（最多不超过可用点数 + disable 数量，严禁动 is_fixed=True 的固定加成）；不需要调整则留空。\n"
+            "2. 编队规则：每个势力（org_id）最多只能上阵 1 名队长卡！总上阵人数不超过可用出战位（若本次刚开启了部队人数+1则可多填1位）。"
+            "请优先覆盖副本有利属性，搭配 0费连击手 + 高ATK/高倍率主力输出 + 回复/异常/防护辅助。\n"
+            "3. 必须严格输出 JSON 对象："
+            '{"enable_bonus_indices": [整数], "disable_bonus_indices": [整数], "desired_card_ids": ["卡牌ID", ...], "reasoning": "<1-2句简短中文理由>"}。\n'
+            f"合法可开关加成编号：{valid_bonus_indices}；合法可出战卡牌 ID 必须在提供的卡池中。"
+            "若当前编队已很合理无需更换，desired_card_ids 可留空。"
+        )
+        if game_rules:
+            sys_prompt += f"\n背景规则：{game_rules}"
+
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": party_context},
+        ]
+        parsed, usage = self._invoke_structured(model=model, messages=messages, schema_cls=_PartyPlan)
+        valid_bset = set(valid_bonus_indices)
+        valid_cset = set(valid_card_ids)
+        en_b = [i for i in parsed.enable_bonus_indices if i in valid_bset]
+        dis_b = [i for i in parsed.disable_bonus_indices if i in valid_bset and i not in en_b]
+        cards = [c for c in dict.fromkeys(parsed.desired_card_ids) if c in valid_cset][: max(1, avail_slots + 2)]
+        return en_b, dis_b, cards, parsed.reasoning.strip(), usage
+
     def _invoke_structured(
         self,
         model: str,

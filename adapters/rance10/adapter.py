@@ -607,6 +607,168 @@ def parse_r10_battle_result_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_r10_map_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/map_state.r10` emitted by SceneQuestMap hooks."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] == "MAP_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "awaiting_route": False}
+    if first[0] != "MAP_HEADER" or len(first) < 5:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    seq = _i(first[1])
+    quest_name = _strip_r10_tags(first[2])
+    place_name = _strip_r10_tags(first[3])
+    is_party_enable = _i(first[4]) != 0
+    selections: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "SEL" and len(parts) >= 8:
+            is_sel = _i(parts[4]) != 0
+            story = _strip_r10_tags(parts[6])
+            desc = _strip_r10_tags(parts[7])
+            next_node = _strip_r10_tags(parts[5])
+            label = desc or story or next_node or f"路线#{_i(parts[1]) + 1}"
+            selections.append(
+                {
+                    "index": _i(parts[1]),
+                    "branch_type": _i(parts[2]),
+                    "selection_type": _i(parts[3]),
+                    "is_selectable": is_sel,
+                    "next_node": next_node,
+                    "story": story,
+                    "desc": desc,
+                    "label": label,
+                }
+            )
+    selectable = [s for s in selections if s["is_selectable"]]
+    return {
+        "seq": seq,
+        "awaiting_route": bool(selectable),
+        "quest_name": quest_name,
+        "place_name": place_name,
+        "is_party_enable": is_party_enable,
+        "selections": selections,
+        "selectable": selectable,
+    }
+
+
+def parse_r10_party_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/party_state.r10` (PartyBonus, current slots, deployable card pool)."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] != "PARTY_HEADER" or len(first) < 6:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    seq = _i(first[1])
+    avail_slots = _i(first[2])
+    bonus_total_pts = _i(first[3])
+    bonus_avail_pts = _i(first[4])
+    party_rank = _i(first[5])
+
+    adv_elems: List[str] = []
+    bonuses: List[Dict[str, Any]] = []
+    slots: List[Dict[str, Any]] = []
+    pool_by_id: Dict[str, Dict[str, Any]] = {}
+    pool_order: List[str] = []
+
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        tag = parts[0]
+        if tag == "ADV_ELEM" and len(parts) >= 2:
+            eid = _i(parts[1])
+            if eid > 0:
+                ename = _ELEMENT_NAMES.get(eid, str(eid))
+                if ename not in adv_elems:
+                    adv_elems.append(ename)
+        elif tag == "PB" and len(parts) >= 8:
+            bonuses.append(
+                {
+                    "index": _i(parts[1]),
+                    "name": _strip_r10_tags(parts[2]),
+                    "value": _i(parts[3]),
+                    "is_use": _i(parts[4]) != 0,
+                    "is_fixed": _i(parts[5]) != 0,
+                    "is_enable": _i(parts[6]) != 0,
+                    "desc": _strip_r10_tags(parts[7]),
+                }
+            )
+        elif tag == "SLOT" and len(parts) >= 9:
+            slots.append(
+                {
+                    "slot_index": _i(parts[1]),
+                    "card_id": _strip_r10_tags(parts[2]),
+                    "name": _strip_r10_tags(parts[3]),
+                    "org_id": _i(parts[4]),
+                    "element": _ELEMENT_NAMES.get(_i(parts[5]), "无"),
+                    "star": _i(parts[6]),
+                    "atk": _i(parts[7]),
+                    "hp": _i(parts[8]),
+                }
+            )
+        elif tag == "POOL" and len(parts) >= 8:
+            cid = _strip_r10_tags(parts[1])
+            if not cid or cid in pool_by_id:
+                continue
+            card = {
+                "card_id": cid,
+                "name": _strip_r10_tags(parts[2]),
+                "org_id": _i(parts[3]),
+                "element": _ELEMENT_NAMES.get(_i(parts[4]), "无"),
+                "star": _i(parts[5]),
+                "atk": _i(parts[6]),
+                "hp": _i(parts[7]),
+                "skills": [],
+            }
+            pool_by_id[cid] = card
+            pool_order.append(cid)
+        elif tag == "PSK" and len(parts) >= 8:
+            cid = _strip_r10_tags(parts[1])
+            card = pool_by_id.get(cid)
+            if card is not None and len(card["skills"]) < 4:
+                sk_name = _strip_r10_tags(parts[2])
+                if sk_name:
+                    card["skills"].append(
+                        {
+                            "name": sk_name,
+                            "cost_ap": _i(parts[3]),
+                            "kind": {1: "主动", 10: "自动", 20: "持续", 30: "被动"}.get(_i(parts[4]), "技能"),
+                            "is_attack": _i(parts[5]) != 0,
+                            "heal_pct": _i(parts[6]),
+                            "desc": _strip_r10_tags(parts[7])[:36],
+                        }
+                    )
+
+    return {
+        "seq": seq,
+        "avail_slots": avail_slots,
+        "bonus_total_pts": bonus_total_pts,
+        "bonus_avail_pts": bonus_avail_pts,
+        "party_rank": party_rank,
+        "advantage_elements": adv_elems,
+        "bonuses": bonuses,
+        "slots": slots,
+        "pool": [pool_by_id[cid] for cid in pool_order],
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -631,9 +793,66 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_card_command_path = self.bridge_dir / "card_command.r10"
         self.r10_result_path = self.bridge_dir / "result.r10"
         self.r10_auto_result_flag = self.bridge_dir / "auto_result.flag"
+        self.r10_map_state_path = self.bridge_dir / "map_state.r10"
+        self.r10_map_command_path = self.bridge_dir / "map_command.r10"
+        self.r10_party_state_path = self.bridge_dir / "party_state.r10"
+        self.r10_party_command_path = self.bridge_dir / "party_command.r10"
         self._last_result_seq: Optional[int] = None
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+
+    def read_map_state(self) -> Optional[Dict[str, Any]]:
+        """Read active SceneQuestMap route selection state if waiting for map input."""
+        if not self._attached or not self.r10_map_state_path.exists():
+            return None
+        try:
+            raw = self.r10_map_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_map_state_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("awaiting_route"):
+            return None
+        return parsed
+
+    def execute_map_selection(self, seq: int, branch_type: int) -> bool:
+        """Advance a single-path QuestMap route (NEVER called on forks)."""
+        if not self._attached:
+            return False
+        payload = f"{int(seq)}\n{int(branch_type)}\n"
+        tmp_path = self.r10_map_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_map_command_path)
+        return True
+
+    def read_party_state(self) -> Optional[Dict[str, Any]]:
+        """Read latest PartyBonus & Party/CardPool snapshot dumped on QuestMap."""
+        if not self._attached or not self.r10_party_state_path.exists():
+            return None
+        try:
+            raw = self.r10_party_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            return parse_r10_party_state_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+
+    def execute_party_ops(self, seq: int, ops: List[tuple[int, int, str]]) -> bool:
+        """Send native PartyBonus.SetUse (kind=1) and Party.SetCardIdAutoWithIndex (kind=2) ops."""
+        if not self._attached or not ops:
+            return False
+        lines = [str(int(seq)), str(len(ops))]
+        for kind, idx_arg, val_str in ops:
+            lines.append(str(int(kind)))
+            lines.append(str(int(idx_arg)))
+            lines.append(str(val_str).replace("\n", "").replace("\r", ""))
+        payload = "\n".join(lines) + "\n"
+        tmp_path = self.r10_party_command_path.with_suffix(".tmp")
+        # Card IDs in Chinese Rance 10 may contain GBK characters
+        tmp_path.write_bytes(payload.encode("gbk", errors="replace"))
+        os.replace(tmp_path, self.r10_party_command_path)
+        return True
 
     def read_battle_result(self) -> Optional[Dict[str, Any]]:
         """Read latest post-battle result feedback (overkill %, treasure %, got_treasure) once per battle."""

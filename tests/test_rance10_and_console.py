@@ -632,3 +632,84 @@ def test_tactical_memory_reflexion_and_overkill_result_feedback(tmp_path: Path):
     assert "超杀提高宝箱率" in ctx2
     assert "历史交手1次" in ctx2
     assert "掉箱0/1次" in ctx2
+
+
+def test_rance10_quest_map_auto_advance_stops_on_fork_and_party_bonus_optin(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+
+    # 1. Linear single-path map node (1 selectable choice)
+    linear_map = "\n".join(
+        [
+            "MAP_HEADER\t1\t自由都市探索\t平原入口\t1",
+            "SEL\t0\t10\t1\t1\tN02\t前进\t继续深入平原",
+            "END",
+        ]
+    )
+    party_tsv = "\n".join(
+        [
+            "PARTY_HEADER\t1\t2\t2\t1\t8",
+            "ADV_ELEM\t1",
+            "PB\t0\t全灭追击\t1\t0\t0\t1\t全灭后继续追击冲超杀",
+            "PB\t1\t攻击强化\t10\t1\t0\t1\t全队攻击+10%",
+            "SLOT\t0\tc_rance\t兰斯\t1\t1\t3\t600\t1200",
+            "SLOT\t1\t\t\t0\t0\t0\t0\t0",
+            "POOL\tc_rance\t兰斯\t1\t1\t3\t600\t1200",
+            "PSK\tc_rance\t突击零\t0\t1\t1\t0\t0费物理连击",
+            "POOL\tc_sill\t希露\t2\t1\t2\t500\t900",
+            "PSK\tc_sill\t火之矢\t1\t1\t1\t0\t炎属性魔法",
+            "END",
+        ]
+    )
+    (bridge_dir / "map_state.r10").write_bytes((linear_map + "\n").encode("gbk"))
+    (bridge_dir / "party_state.r10").write_bytes((party_tsv + "\n").encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
+    map_alerts = []
+    engine = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(enable_auto_map_advance=False, enable_auto_party=False),
+        on_map_alert=lambda a: map_alerts.append(a),
+    )
+
+    # Default (both checkboxes OFF): party advises without writing party_command.r10, map does NOT auto-click
+    p_adv = engine.poll_party_and_bonus()
+    assert p_adv is not None and p_adv["applied"] is False
+    assert any("全灭追击" in x for x in p_adv["bonus_changes"])
+    assert any("希露" in x for x in p_adv["party_changes"])
+    assert not (bridge_dir / "party_command.r10").exists()
+    assert engine.poll_quest_map() is None
+    assert not (bridge_dir / "map_command.r10").exists()
+
+    # Enable opt-in auto-party & auto-map: applies PartyBonus + fills empty slot, and clicks linear branch_type=10!
+    engine.set_auto_party_enabled(True)
+    p_adv2 = engine.poll_party_and_bonus()
+    assert p_adv2 is not None and p_adv2["applied"] is True
+    pcmd_lines = (bridge_dir / "party_command.r10").read_bytes().decode("gbk").splitlines()
+    assert pcmd_lines[0] == "1" and pcmd_lines[1] == "2"
+    assert pcmd_lines[2:5] == ["1", "0", "1"]       # g_partyBonus.SetUse(1, 0) -> 全灭追击
+    assert pcmd_lines[5:8] == ["2", "1", "c_sill"]  # g_party.SetCardIdAutoWithIndex(1, "c_sill")
+
+    engine.set_auto_map_advance_enabled(True)
+    m_res = engine.poll_quest_map()
+    assert m_res is not None and m_res["auto_advanced"] is True
+    assert (bridge_dir / "map_command.r10").read_text(encoding="ascii").splitlines() == ["1", "10"]
+    (bridge_dir / "map_command.r10").unlink()
+
+    # 2. Fork node (2 selectable choices): MUST STOP and emit fork alert, NEVER write map_command.r10!
+    fork_map = "\n".join(
+        [
+            "MAP_HEADER\t2\t自由都市探索\t三岔口\t1",
+            "SEL\t0\t1\t1\t1\tN03\t左路\t前往宝箱房间",
+            "SEL\t1\t2\t1\t1\tN04\t右路\t直接挑战Boss",
+            "END",
+        ]
+    )
+    (bridge_dir / "map_state.r10").write_bytes((fork_map + "\n").encode("gbk"))
+    m_fork = engine.poll_quest_map()
+    assert m_fork is not None and m_fork["kind"] == "fork" and m_fork["auto_advanced"] is False
+    assert len(map_alerts) == 1
+    assert not (bridge_dir / "map_command.r10").exists()

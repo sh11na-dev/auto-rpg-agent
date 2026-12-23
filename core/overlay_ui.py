@@ -73,6 +73,8 @@ class TacticalOverlayWindow:
         self._rendered_step_count = -1
         self._rendered_review_id: Optional[str] = None
         self._rendered_card_seq: Optional[int] = None
+        self._rendered_map_seq: Optional[int] = None
+        self._rendered_party_key: Optional[str] = None
 
         self.root = tk.Tk()
         self.root.title("AutoRPG-Agent Overlay")
@@ -99,6 +101,8 @@ class TacticalOverlayWindow:
         self._persistent_var = tk.BooleanVar(value=False)
         self._review_var = tk.BooleanVar(value=bool(engine.config.enable_post_battle_review))
         self._auto_pick_var = tk.BooleanVar(value=bool(engine.config.enable_auto_pick_card))
+        self._auto_map_var = tk.BooleanVar(value=bool(engine.config.enable_auto_map_advance))
+        self._auto_party_var = tk.BooleanVar(value=bool(engine.config.enable_auto_party))
 
         self._build_ui()
         self._win32_hwnd: Optional[int] = None
@@ -244,8 +248,12 @@ class TacticalOverlayWindow:
         )
         review_chk.pack(side=tk.RIGHT)
 
+        # Second compact toolbar row for opt-in automation switches
+        opt_bar = tk.Frame(self._body, bg=self.CARD_BG, pady=2, padx=8)
+        opt_bar.pack(fill=tk.X, padx=6, pady=(0, 4))
+
         auto_pick_chk = tk.Checkbutton(
-            meta_bar,
+            opt_bar,
             text="自动选卡",
             variable=self._auto_pick_var,
             command=self._on_toggle_auto_pick,
@@ -258,7 +266,39 @@ class TacticalOverlayWindow:
             bd=0,
             highlightthickness=0,
         )
-        auto_pick_chk.pack(side=tk.RIGHT, padx=(0, 6))
+        auto_pick_chk.pack(side=tk.LEFT, padx=(0, 8))
+
+        auto_map_chk = tk.Checkbutton(
+            opt_bar,
+            text="自动推图",
+            variable=self._auto_map_var,
+            command=self._on_toggle_auto_map,
+            bg=self.CARD_BG,
+            fg=self.ACCENT,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD_BG,
+            activeforeground=self.ACCENT,
+            font=self._font_small,
+            bd=0,
+            highlightthickness=0,
+        )
+        auto_map_chk.pack(side=tk.LEFT, padx=(0, 8))
+
+        auto_party_chk = tk.Checkbutton(
+            opt_bar,
+            text="自动配队/加成",
+            variable=self._auto_party_var,
+            command=self._on_toggle_auto_party,
+            bg=self.CARD_BG,
+            fg=self.OK,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD_BG,
+            activeforeground=self.OK,
+            font=self._font_small,
+            bd=0,
+            highlightthickness=0,
+        )
+        auto_party_chk.pack(side=tk.LEFT)
 
         # Live AI commentary & review text feed
         feed_frame = tk.Frame(self._body, bg=self.BG)
@@ -392,6 +432,12 @@ class TacticalOverlayWindow:
     def _on_toggle_auto_pick(self) -> None:
         self.engine.set_auto_pick_card_enabled(bool(self._auto_pick_var.get()))
 
+    def _on_toggle_auto_map(self) -> None:
+        self.engine.set_auto_map_advance_enabled(bool(self._auto_map_var.get()))
+
+    def _on_toggle_auto_party(self) -> None:
+        self.engine.set_auto_party_enabled(bool(self._auto_party_var.get()))
+
     def _on_send_directive(self) -> None:
         text = self._entry.get().strip()
         if not text:
@@ -414,6 +460,8 @@ class TacticalOverlayWindow:
         self._pause_btn.configure(text="继续" if paused else "暂停")
         self._review_var.set(bool(snap.get("enable_post_battle_review")))
         self._auto_pick_var.set(bool(snap.get("enable_auto_pick_card")))
+        self._auto_map_var.set(bool(snap.get("enable_auto_map_advance")))
+        self._auto_party_var.set(bool(snap.get("enable_auto_party")))
 
         st = snap.get("state")
         if st:
@@ -437,21 +485,33 @@ class TacticalOverlayWindow:
         rev_key = f"{last_rev['battle_id']}:{last_rev['steps']}" if last_rev else None
         card_adv = snap.get("last_card_advice")
         card_key = int(card_adv["seq"]) if card_adv else None
+        map_alert = snap.get("last_map_alert")
+        map_key = int(map_alert["seq"]) if map_alert else None
+        party_adv = snap.get("last_party_advice")
+        party_key = (
+            f"{party_adv.get('seq')}:{party_adv.get('applied')}:{len(party_adv.get('bonus_changes') or [])}:{len(party_adv.get('party_changes') or [])}"
+            if party_adv
+            else None
+        )
         halt_reason = snap.get("halt_reason")
 
         if (
             len(steps) != self._rendered_step_count
             or rev_key != self._rendered_review_id
             or card_key != self._rendered_card_seq
+            or map_key != self._rendered_map_seq
+            or party_key != self._rendered_party_key
             or halt_reason
         ):
             self._rendered_step_count = len(steps)
             self._rendered_review_id = rev_key
             self._rendered_card_seq = card_key
+            self._rendered_map_seq = map_key
+            self._rendered_party_key = party_key
             self._feed.configure(state=tk.NORMAL)
             self._feed.delete("1.0", tk.END)
 
-            if not steps and not last_rev and not card_adv:
+            if not steps and not last_rev and not card_adv and not map_alert and not party_adv:
                 self._feed.insert(
                     tk.END,
                     "进入战斗后这里会实时滚动 AI 的出牌与吐槽。\n下方输入框可随时下达临时/常驻战术指令。\n",
@@ -463,6 +523,35 @@ class TacticalOverlayWindow:
                     self._feed.insert(tk.END, f"▸ {header}\n", "action")
                     if body:
                         self._feed.insert(tk.END, f"  {body}\n", "body")
+
+            if map_alert and map_alert.get("kind") == "fork":
+                opts = " | ".join(
+                    f"[{i + 1}] {lbl}" for i, lbl in enumerate(map_alert.get("options") or [])
+                )
+                loc = " · ".join(
+                    x for x in (map_alert.get("quest_name"), map_alert.get("place_name")) if x
+                )
+                self._feed.insert(
+                    tk.END,
+                    f"\n🧭 遇到岔路，请求玩家选路！（{loc or '副本探索'}）\n",
+                    "card_title",
+                )
+                if opts:
+                    self._feed.insert(tk.END, f"  可选路线: {opts}\n", "body")
+
+            if party_adv and (party_adv.get("bonus_changes") or party_adv.get("party_changes")):
+                mode_p = "已自动应用" if party_adv.get("applied") else "仅建议(勾选自动配队/加成生效)"
+                changes = " ; ".join(
+                    [*(party_adv.get("bonus_changes") or []), *(party_adv.get("party_changes") or [])]
+                )
+                self._feed.insert(
+                    tk.END,
+                    f"\n📋 部队加成/编队 · {mode_p}\n",
+                    "action",
+                )
+                self._feed.insert(tk.END, f"  调整: {changes}\n", "body")
+                if party_adv.get("reasoning"):
+                    self._feed.insert(tk.END, f"  理由: {party_adv['reasoning']}\n", "muted")
 
             if last_rev:
                 res_info = last_rev.get("battle_result") or {}

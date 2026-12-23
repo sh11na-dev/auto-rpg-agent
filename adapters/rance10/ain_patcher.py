@@ -77,12 +77,13 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_DumpResult"
+PATCH_MARKER_FUNC = "AutoRPG_OnMapFrame"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
     "AutoRPG_FloatToStr",
     "AutoRPG_OnResultFrame",
+    "AutoRPG_DumpResult",
 )
 
 
@@ -304,6 +305,21 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_RES_TMP = s_idx("result.tmp")
     S_RES_FILE = s_idx("result.r10")
     S_RESULT = s_idx("RESULT\t")
+    S_MAP_TMP = s_idx("map_state.tmp")
+    S_MAP_FILE = s_idx("map_state.r10")
+    S_MAP_CMD = s_idx("map_command.r10")
+    S_MAP_HDR = s_idx("MAP_HEADER\t")
+    S_MAP_SEL = s_idx("SEL\t")
+    S_MAP_IDLE = s_idx("MAP_IDLE\t")
+    S_ADV_ELEM = s_idx("ADV_ELEM\t")
+    S_PARTY_TMP = s_idx("party_state.tmp")
+    S_PARTY_FILE = s_idx("party_state.r10")
+    S_PARTY_CMD = s_idx("party_command.r10")
+    S_PARTY_HDR = s_idx("PARTY_HEADER\t")
+    S_PB = s_idx("PB\t")
+    S_SLOT = s_idx("SLOT\t")
+    S_POOL = s_idx("POOL\t")
+    S_PSK = s_idx("PSK\t")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -320,10 +336,20 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_RES_TICK = orig_glob_count + 10
     G_RES_SEQ = orig_glob_count + 11
     G_RES_DUMPED = orig_glob_count + 12
+    G_QUESTMAP = orig_glob_count + 13
+    G_MAP_WAIT = orig_glob_count + 14
+    G_MAP_SEQ = orig_glob_count + 15
+    G_MAP_TICK = orig_glob_count + 16
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
     ST_SCENE_RESULT = sym.st("SceneBattleResult")
     ST_SCENE_GETCARD = sym.st("SceneGetCard")
+    ST_SCENE_QUESTMAP = sym.st("SceneQuestMap")
+    ST_QUEST = sym.st("Quest")
+    ST_QM_OBJECT = sym.st("QuestMapObject")
+    ST_QM_PARAM = sym.st("QuestMapParamAccessor")
+    ST_QM_SELECTION = sym.st("QuestMapSelection")
+    ST_ORG_CARD_COL = sym.st("OrganizationCardCollection")
     ST_GETCARD_VIEW = sym.st("GetCardView")
     ST_BATTLE_PLAYER = sym.st("BattlePlayer")
     ST_COMMON_STATUS = sym.st("CommonStatus")
@@ -365,11 +391,16 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_res_tick", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_res_seq", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_res_dumped", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_questmap", AinType(AIN_REF_STRUCT, ST_SCENE_QUESTMAP, 0), -1, enc),
+            _pack_global_var("g_autorpg_map_waiting", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_map_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_map_tick", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
     # ---- Existing symbols ----
     G_PARTY = sym.glob("g_party")
+    G_PLAYER_CARD = sym.glob("g_playerCard")
     G_PARTY_BONUS = sym.glob("g_partyBonus")
     G_COMMON_PARAM = sym.glob("g_playerCommonParam")
     G_CP_BONUS = sym.glob("g_clearPointBonus")
@@ -439,6 +470,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_PARTY_TOTAL_HP = sym.fn("Party@TotalHp::get", nr_args=0)
     FN_PARTY_AVAIL_CNT = sym.fn("Party@GetAvailableCount", nr_args=0)
     FN_PARTY_GET_LEADER = sym.fn("Party@GetLeader", nr_args=1)
+    FN_PARTY_SET_AUTO = sym.fn("Party@SetCardIdAutoWithIndex", nr_args=2)
+    FN_PARTY_RECALC = sym.fn("Party@RecalcStatus", nr_args=0)
+
+    FN_CARD_ID = sym.fn("PlayerCard@Id::get", nr_args=0)
+    FN_IS_ORG_CARD = sym.fn("isOrganizableCard", nr_args=1, first_arg_type=AIN_REF_STRUCT)
 
     FN_LEADER_IS_EXIST = sym.fn("LeaderCard@IsExist", nr_args=0)
     FN_LEADER_CARD_ID = sym.fn("LeaderCard@CardId::get", nr_args=0)
@@ -510,10 +546,33 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     FN_PB_COUNT = sym.fn("PartyBonusSwitcher@GetCount", nr_args=0)
     FN_PB_GET = sym.fn("PartyBonusSwitcher@GetRef", nr_args=1)
+    FN_PB_GET_PT = sym.fn("PartyBonusSwitcher@GetPoint", nr_args=0)
+    FN_PB_AVAIL_PT = sym.fn("PartyBonusSwitcher@GetAvailablePoint", nr_args=0)
+    FN_PB_SET_USE = sym.fn("PartyBonusSwitcher@SetUse", nr_args=2)
     FN_PB_IS_USE = sym.fn("PartyBonus@IsUse::get", nr_args=0)
+    FN_PB_IS_FIXED = sym.fn("PartyBonus@IsFixed::get", nr_args=0)
+    FN_PB_IS_ENABLE = sym.fn("PartyBonus@IsEnable::get", nr_args=0)
     FN_PB_NAME = sym.fn("PartyBonus@GetName", nr_args=0)
     FN_PB_VAL = sym.fn("PartyBonus@Value::get", nr_args=0)
     FN_PB_DESC = sym.fn("PartyBonus@GetDesc", nr_args=0)
+
+    FN_SQM_CTOR = sym.fn("SceneQuestMap@0", nr_args=5)
+    FN_SQM_INIT2 = sym.fn("SceneQuestMap@2", nr_args=0)
+    FN_SQM_CURR_OBJ = sym.fn("SceneQuestMap@CurrentObject::get", nr_args=0)
+    FN_SQM_ONCLICK = sym.fn("SceneQuestMap@OnClickSelection", nr_args=1)
+    FN_QMSV_DISABLE_BTN = sym.fn("QuestMapSelectionView@DisableButton", nr_args=0)
+    FN_QMO_PARAM = sym.fn("QuestMapObject@Param::get", nr_args=0)
+    FN_QMP_PLACENAME = sym.fn("QuestMapParamAccessor@PlaceName::get", nr_args=0)
+    FN_QMP_IS_PARTY = sym.fn("QuestMapParamAccessor@IsPartyEnable::get", nr_args=0)
+    FN_QMP_GET_DESC = sym.fn("QuestMapParamAccessor@GetDesc", nr_args=0)
+    FN_QMS_BRANCH = sym.fn("QuestMapSelection@BranchType::get", nr_args=0)
+    FN_QMS_SELTYPE = sym.fn("QuestMapSelection@SelectionType::get", nr_args=0)
+    FN_QMS_SELECTABLE = sym.fn("QuestMapSelection@IsSelectable::get", nr_args=0)
+    FN_QMS_NEXTNODE = sym.fn("QuestMapSelection@NextNodeId::get", nr_args=0)
+    FN_QMS_STORY = sym.fn("QuestMapSelection@Story::get", nr_args=0)
+    FN_QMS_PARAM = sym.fn("QuestMapSelection@Param::get", nr_args=0)
+    FN_QUEST_NAME = sym.fn("Quest@Name::get", nr_args=0)
+    FN_QUEST_ADV_ELEM = sym.fn("Quest@AdvantageElements::get", nr_args=0)
 
     FN_CPB_BONUS = sym.fn("ClearPointBonusCollection@Bonus::get", nr_args=0)
     FN_CPB_IS_USE = sym.fn("ClearPointBonus@IsUse::get", nr_args=0)
@@ -548,6 +607,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SBR_STACK = sym.member("SceneBattleResult", "m_sceneStack")
     M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
     M_SBR_IS_TREASURE = sym.member("SceneBattleResult", "m_isGetTreasure")
+    M_SQM_STACK = sym.member("SceneQuestMap", "m_sceneStack")
+    M_SQM_SELS = sym.member("SceneQuestMap", "m_selections")
+    M_SQM_QUEST = sym.member("SceneQuestMap", "m_quest")
+    M_PCC_ORG = sym.member("PlayerCardCollection", "m_org")
+    M_OCC_CARD = sym.member("OrganizationCardCollection", "m_card")
     M_SGC_BOXTYPE = sym.member("SceneGetCard", "m_cardBoxType")
     M_SGC_STACK = sym.member("SceneGetCard", "m_sceneStack")
     M_SGC_COUNT = sym.member("SceneGetCard", "m_count")
@@ -577,6 +641,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_CARD_FRAME = orig_fn_count + 14
     FN_DUMP_RESULT = orig_fn_count + 15
     FN_ON_RES_FRAME = orig_fn_count + 16
+    FN_WRITE_MAP_IDLE = orig_fn_count + 17
+    FN_DUMP_MAP = orig_fn_count + 18
+    FN_DUMP_PARTY = orig_fn_count + 19
+    FN_ON_MAP_READY = orig_fn_count + 20
+    FN_ON_MAP_BUSY = orig_fn_count + 21
+    FN_ON_MAP_FRAME = orig_fn_count + 22
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -1706,6 +1776,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.label("fr_ret")
     cb.emit(OP_CALLFUNC, FN_ON_CARD_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_RES_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_MAP_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -2260,7 +2331,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_DUMP_RESULT)
     func_entries.append(
-        _pack_func_entry(addr_dump_result, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
+        _pack_func_entry(addr_dump_result, "AutoRPG_DumpResult", AinType(AIN_VOID, -1, 0), 0, [], enc)
     )
 
     # =========================================================================
@@ -2359,6 +2430,792 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_ENDFUNC, FN_ON_RES_FRAME)
     func_entries.append(
         _pack_func_entry(addr_res_frame, "AutoRPG_OnResultFrame", AinType(AIN_VOID, -1, 0), 0, res_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 17: AutoRPG_WriteMapIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_MAP_IDLE)
+    addr_map_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_MAP_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "midle_done")
+    tf_write_s(S_MAP_IDLE)
+    tf_write_int(lambda: load_g(G_MAP_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_MAP_FILE)
+    push_dir_plus(S_MAP_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("midle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_MAP_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_map_idle, "AutoRPG_WriteMapIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 18: AutoRPG_DumpMapState() -> void
+    # =========================================================================
+    map_dump_locals = [
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                 # 0
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                 # 1
+        _VarSpec("r_obj", AinType(AIN_REF_STRUCT, ST_QM_OBJECT, 0)),            # 2
+        _VarSpec("r_param", AinType(AIN_REF_STRUCT, ST_QM_PARAM, 0)),           # 3
+        _VarSpec("r_sel", AinType(AIN_REF_STRUCT, ST_QM_SELECTION, 0)),         # 4
+        _VarSpec("r_sparam", AinType(AIN_REF_STRUCT, ST_QM_PARAM, 0)),          # 5
+    ]
+    MD_I, MD_N, MD_OBJ, MD_PARAM, MD_SEL, MD_SPARAM = 0, 1, 2, 3, 4, 5
+
+    cb.emit(OP_FUNC, FN_DUMP_MAP)
+    addr_dump_map = cb.pc
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "mdump_exit")
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_MAP_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "mdump_exit")
+
+    # MAP_HEADER\t<seq>\t<quest_name>\t<place_name>\t<is_party_enable>\n
+    tf_write_s(S_MAP_HDR)
+    tf_write_int(lambda: load_g(G_MAP_SEQ))
+    tf_write_s(S_TAB)
+    # quest_name (guard m_quest != -1)
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, M_SQM_QUEST)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "md_no_qname")
+    tf_write_clean(
+        lambda: (
+            load_g(G_QUESTMAP),
+            cb.emit(OP_PUSH, M_SQM_QUEST),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, FN_QUEST_NAME),
+            cb.emit(OP_CALLMETHOD, 0),
+        )
+    )
+    cb.emit_jump(OP_JUMP, "md_qname_done")
+    cb.label("md_no_qname")
+    tf_write_s(S_EMPTY)
+    cb.label("md_qname_done")
+    tf_write_s(S_TAB)
+
+    # CurrentObject -> Param -> PlaceName & IsPartyEnable
+    store_owned_ref_l(MD_OBJ, lambda: emit_method0_on_g(G_QUESTMAP, FN_SQM_CURR_OBJ))
+    load_l(MD_OBJ)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "md_no_obj")
+    store_owned_ref_l(MD_PARAM, lambda: emit_method0_on_l(MD_OBJ, FN_QMO_PARAM))
+    load_l(MD_PARAM)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "md_no_obj")
+    tf_write_clean(lambda: emit_method0_on_l(MD_PARAM, FN_QMP_PLACENAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(MD_PARAM, FN_QMP_IS_PARTY))
+    cb.emit_jump(OP_JUMP, "md_obj_done")
+    cb.label("md_no_obj")
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    cb.label("md_obj_done")
+    tf_write_s(S_NL)
+    clear_ref_l(MD_PARAM)
+    clear_ref_l(MD_OBJ)
+
+    # Iterate g_autorpg_questmap.m_selections
+    set_l_int(
+        MD_N,
+        lambda: (
+            load_g(G_QUESTMAP),
+            cb.emit(OP_PUSH, M_SQM_SELS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT),
+        ),
+    )
+    set_l_int(MD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("msel_loop")
+    load_l(MD_I)
+    load_l(MD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "msel_end")
+    store_owned_ref_l(
+        MD_SEL,
+        lambda: (
+            load_g(G_QUESTMAP),
+            cb.emit(OP_PUSH, M_SQM_SELS),
+            cb.emit(OP_REF),
+            load_l(MD_I),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT),
+        ),
+    )
+    load_l(MD_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "msel_next")
+    # SEL\t<idx>\t<branch_type>\t<sel_type>\t<is_selectable>\t<next_node>\t<story>\t<desc>\n
+    tf_write_s(S_MAP_SEL)
+    tf_write_int(lambda: load_l(MD_I))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(MD_SEL, FN_QMS_BRANCH))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(MD_SEL, FN_QMS_SELTYPE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(MD_SEL, FN_QMS_SELECTABLE))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(MD_SEL, FN_QMS_NEXTNODE))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(MD_SEL, FN_QMS_STORY))
+    tf_write_s(S_TAB)
+    store_owned_ref_l(MD_SPARAM, lambda: emit_method0_on_l(MD_SEL, FN_QMS_PARAM))
+    load_l(MD_SPARAM)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "msel_no_desc")
+    tf_write_clean(lambda: emit_method0_on_l(MD_SPARAM, FN_QMP_GET_DESC))
+    cb.emit_jump(OP_JUMP, "msel_desc_done")
+    cb.label("msel_no_desc")
+    tf_write_s(S_EMPTY)
+    cb.label("msel_desc_done")
+    clear_ref_l(MD_SPARAM)
+    tf_write_s(S_NL)
+    cb.label("msel_next")
+    clear_ref_l(MD_SEL)
+    set_l_int(MD_I, lambda: (load_l(MD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "msel_loop")
+    cb.label("msel_end")
+
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_MAP_FILE)
+    push_dir_plus(S_MAP_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("mdump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_MAP)
+    func_entries.append(
+        _pack_func_entry(addr_dump_map, "AutoRPG_DumpMapState", AinType(AIN_VOID, -1, 0), 0, map_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 19: AutoRPG_DumpPartyState() -> void
+    #   Dumps PartyBonuses (with available points), current party slots,
+    #   quest advantageous elements, and all deployable cards in g_playerCard.
+    # =========================================================================
+    party_dump_locals = [
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                                 # 0
+        _VarSpec("j", AinType(AIN_INT, -1, 0)),                                                 # 1
+        _VarSpec("k", AinType(AIN_INT, -1, 0)),                                                 # 2
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                                 # 3
+        _VarSpec("m", AinType(AIN_INT, -1, 0)),                                                 # 4
+        _VarSpec("s_n", AinType(AIN_INT, -1, 0)),                                               # 5
+        _VarSpec("r_pb", AinType(AIN_REF_STRUCT, ST_PARTY_BONUS, 0)),                           # 6
+        _VarSpec("r_ldr", AinType(AIN_REF_STRUCT, ST_LEADER_CARD, 0)),                          # 7
+        _VarSpec("r_card", AinType(AIN_REF_STRUCT, ST_PLAYER_CARD, 0)),                         # 8
+        _VarSpec("r_org", AinType(AIN_REF_STRUCT, ST_ORG_CARD_COL, 0)),                         # 9
+        _VarSpec("r_skarr", AinType(80, -1, 1, AinType(AIN_REF_STRUCT, ST_PLAYER_SKILL, 0))),   # 10
+        _VarSpec("r_sk", AinType(AIN_REF_STRUCT, ST_PLAYER_SKILL, 0)),                          # 11
+        _VarSpec("r_advarr", AinType(80, -1, 1, AinType(AIN_INT, -1, 0))),                      # 12
+    ]
+    PD_I, PD_J, PD_K, PD_N, PD_M, PD_SN = 0, 1, 2, 3, 4, 5
+    PD_PB, PD_LDR, PD_CARD, PD_ORG, PD_SKARR, PD_SK, PD_ADV = 6, 7, 8, 9, 10, 11, 12
+
+    cb.emit(OP_FUNC, FN_DUMP_PARTY)
+    addr_dump_party = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_PARTY_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "pdump_exit")
+
+    # PARTY_HEADER\t<seq>\t<avail_slots>\t<bonus_total_pts>\t<bonus_avail_pts>\t<party_rank>\n
+    tf_write_s(S_PARTY_HDR)
+    tf_write_int(lambda: load_g(G_MAP_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY, FN_PARTY_AVAIL_CNT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY_BONUS, FN_PB_GET_PT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY_BONUS, FN_PB_AVAIL_PT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: (load_g(G_COMMON_PARAM), cb.emit(OP_PUSH, M_PCP_RANK), cb.emit(OP_REF)))
+    tf_write_s(S_NL)
+
+    # Quest AdvantageElements (if in SceneQuestMap with valid m_quest)
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_adv_done")
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, M_SQM_QUEST)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_adv_done")
+    store_owned_ref_l(
+        PD_ADV,
+        lambda: (
+            load_g(G_QUESTMAP),
+            cb.emit(OP_PUSH, M_SQM_QUEST),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, FN_QUEST_ADV_ELEM),
+            cb.emit(OP_CALLMETHOD, 0),
+        ),
+    )
+    load_l(PD_ADV)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_adv_done")
+    set_l_int(PD_N, lambda: (load_l(PD_ADV), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT)))
+    set_l_int(PD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_adv_loop")
+    load_l(PD_I)
+    load_l(PD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_adv_done")
+    tf_write_s(S_ADV_ELEM)
+    tf_write_int(lambda: (load_l(PD_ADV), load_l(PD_I), cb.emit(OP_REF)))
+    tf_write_s(S_NL)
+    set_l_int(PD_I, lambda: (load_l(PD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_adv_loop")
+    cb.label("pd_adv_done")
+    clear_ref_l(PD_ADV)
+
+    # All PartyBonuses (PB\t<idx>\t<name>\t<val>\t<is_use>\t<is_fixed>\t<is_enable>\t<desc>\n)
+    set_l_int(PD_N, lambda: emit_method0_on_g(G_PARTY_BONUS, FN_PB_COUNT))
+    set_l_int(PD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_pb_loop")
+    load_l(PD_I)
+    load_l(PD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_pb_end")
+    store_owned_ref_l(
+        PD_PB,
+        lambda: (load_g(G_PARTY_BONUS), cb.emit(OP_PUSH, FN_PB_GET), load_l(PD_I), cb.emit(OP_CALLMETHOD, 1)),
+    )
+    load_l(PD_PB)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_pb_next")
+    tf_write_s(S_PB)
+    tf_write_int(lambda: load_l(PD_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_PB, FN_PB_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_PB, FN_PB_VAL))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_PB, FN_PB_IS_USE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_PB, FN_PB_IS_FIXED))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_PB, FN_PB_IS_ENABLE))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_PB, FN_PB_DESC))
+    tf_write_s(S_NL)
+    cb.label("pd_pb_next")
+    clear_ref_l(PD_PB)
+    set_l_int(PD_I, lambda: (load_l(PD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_pb_loop")
+    cb.label("pd_pb_end")
+
+    # Current Party Slots (SLOT\t<slot_idx>\t<card_id>\t<name>\t<org_id>\t<elem>\t<star>\t<atk>\t<hp>\n)
+    set_l_int(PD_N, lambda: emit_method0_on_g(G_PARTY, FN_PARTY_AVAIL_CNT))
+    set_l_int(PD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_slot_loop")
+    load_l(PD_I)
+    load_l(PD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_slot_end")
+    store_owned_ref_l(
+        PD_LDR,
+        lambda: (load_g(G_PARTY), cb.emit(OP_PUSH, FN_PARTY_GET_LEADER), load_l(PD_I), cb.emit(OP_CALLMETHOD, 1)),
+    )
+    load_l(PD_LDR)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_slot_empty")
+    emit_method0_on_l(PD_LDR, FN_LEADER_IS_EXIST)
+    cb.emit_jump(OP_IFZ, "pd_slot_empty")
+    store_owned_ref_l(PD_CARD, lambda: emit_method0_on_l(PD_LDR, FN_LEADER_CARD_INST))
+    load_l(PD_CARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_slot_empty")
+    tf_write_s(S_SLOT)
+    tf_write_int(lambda: load_l(PD_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ID))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_CARD, FN_CARD_VIEW_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ORG_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ELEMENT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_STAR))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_TOTAL_ATK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_TOTAL_HP))
+    tf_write_s(S_NL)
+    cb.emit_jump(OP_JUMP, "pd_slot_next")
+    cb.label("pd_slot_empty")
+    tf_write_s(S_SLOT)
+    tf_write_int(lambda: load_l(PD_I))
+    tf_write_s(S_TAB)
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_TAB)
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_NL)
+    cb.label("pd_slot_next")
+    clear_ref_l(PD_CARD)
+    clear_ref_l(PD_LDR)
+    set_l_int(PD_I, lambda: (load_l(PD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_slot_loop")
+    cb.label("pd_slot_end")
+
+    # Deployable Card Pool across g_playerCard.m_org
+    set_l_int(
+        PD_N,
+        lambda: (
+            load_g(G_PLAYER_CARD),
+            cb.emit(OP_PUSH, M_PCC_ORG),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    set_l_int(PD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_org_loop")
+    load_l(PD_I)
+    load_l(PD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_org_end")
+    store_owned_ref_l(
+        PD_ORG,
+        lambda: (
+            load_g(G_PLAYER_CARD),
+            cb.emit(OP_PUSH, M_PCC_ORG),
+            cb.emit(OP_REF),
+            load_l(PD_I),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(PD_ORG)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_org_next")
+    set_l_int(
+        PD_M,
+        lambda: (
+            emit_member_on_l(PD_ORG, M_OCC_CARD),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    set_l_int(PD_J, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_card_loop")
+    load_l(PD_J)
+    load_l(PD_M)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_org_next")
+    store_owned_ref_l(
+        PD_CARD,
+        lambda: (
+            emit_member_on_l(PD_ORG, M_OCC_CARD),
+            load_l(PD_J),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(PD_CARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_card_next")
+    load_l(PD_CARD)
+    cb.emit(OP_CALLFUNC, FN_IS_ORG_CARD)
+    cb.emit_jump(OP_IFZ, "pd_card_next")
+
+    # POOL\t<card_id>\t<name>\t<org_id>\t<elem>\t<star>\t<atk>\t<hp>\n
+    tf_write_s(S_POOL)
+    tf_write_clean(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ID))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_CARD, FN_CARD_VIEW_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ORG_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ELEMENT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_STAR))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_TOTAL_ATK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_CARD, FN_CARD_TOTAL_HP))
+    tf_write_s(S_NL)
+
+    # Skills on this pool card
+    store_owned_ref_l(PD_SKARR, lambda: emit_method0_on_l(PD_CARD, FN_CARD_SKILLS))
+    set_l_int(PD_SN, lambda: (load_l(PD_SKARR), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)))
+    set_l_int(PD_K, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("pd_sk_loop")
+    load_l(PD_K)
+    load_l(PD_SN)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "pd_sk_end")
+    store_owned_ref_l(
+        PD_SK,
+        lambda: (load_l(PD_SKARR), load_l(PD_K), cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT)),
+    )
+    load_l(PD_SK)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pd_sk_next")
+    # PSK\t<card_id>\t<sk_name>\t<cost_ap>\t<kind>\t<is_atk>\t<heal_pct>\t<desc>\n
+    tf_write_s(S_PSK)
+    tf_write_clean(lambda: emit_method0_on_l(PD_CARD, FN_CARD_ID))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_SK, FN_SKILL_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_SK, FN_SKILL_COST_AP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_SK, FN_SKILL_KIND))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_SK, FN_SKILL_IS_ATTACK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(PD_SK, FN_SKILL_HEAL_PCT))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(PD_SK, FN_SKILL_DESC))
+    tf_write_s(S_NL)
+    cb.label("pd_sk_next")
+    clear_ref_l(PD_SK)
+    set_l_int(PD_K, lambda: (load_l(PD_K), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_sk_loop")
+    cb.label("pd_sk_end")
+    clear_ref_l(PD_SKARR)
+
+    cb.label("pd_card_next")
+    clear_ref_l(PD_CARD)
+    set_l_int(PD_J, lambda: (load_l(PD_J), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_card_loop")
+
+    cb.label("pd_org_next")
+    clear_ref_l(PD_ORG)
+    set_l_int(PD_I, lambda: (load_l(PD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "pd_org_loop")
+    cb.label("pd_org_end")
+
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_PARTY_FILE)
+    push_dir_plus(S_PARTY_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("pdump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_PARTY)
+    func_entries.append(
+        _pack_func_entry(addr_dump_party, "AutoRPG_DumpPartyState", AinType(AIN_VOID, -1, 0), 0, party_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 20: AutoRPG_OnMapReady() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_MAP_READY)
+    addr_map_ready = cb.pc
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "mready_done")
+    set_g_int(G_MAP_SEQ, lambda: (load_g(G_MAP_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_MAP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_PARTY_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    cb.emit(OP_CALLFUNC, FN_DUMP_MAP)
+    cb.emit(OP_CALLFUNC, FN_DUMP_PARTY)
+    set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_MAP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("mready_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_MAP_READY)
+    func_entries.append(
+        _pack_func_entry(addr_map_ready, "AutoRPG_OnMapReady", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 21: AutoRPG_OnMapBusy() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_MAP_BUSY)
+    addr_map_busy = cb.pc
+    set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_MAP_IDLE)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_MAP_BUSY)
+    func_entries.append(
+        _pack_func_entry(addr_map_busy, "AutoRPG_OnMapBusy", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 22: AutoRPG_OnMapFrame() -> void
+    #   Polls party_command.r10 (PartyBonus & Party formation updates) and
+    #   map_command.r10 (single-path QuestMap auto-advance).
+    # =========================================================================
+    mframe_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("c_arg", AinType(AIN_INT, -1, 0)),                                     # 3
+        _VarSpec("n_ops", AinType(AIN_INT, -1, 0)),                                     # 4
+        _VarSpec("k", AinType(AIN_INT, -1, 0)),                                         # 5
+        _VarSpec("base", AinType(AIN_INT, -1, 0)),                                      # 6
+        _VarSpec("op_kind", AinType(AIN_INT, -1, 0)),                                   # 7
+        _VarSpec("op_i", AinType(AIN_INT, -1, 0)),                                      # 8
+        _VarSpec("op_v", AinType(AIN_INT, -1, 0)),                                      # 9
+        _VarSpec("op_s", AinType(AIN_STRING, -1, 0)),                                   # 10
+        _VarSpec("n_lines", AinType(AIN_INT, -1, 0)),                                   # 11
+    ]
+    MF_TEXT, MF_LINES, MF_SEQ, MF_ARG, MF_NOPS, MF_K, MF_BASE = 0, 1, 2, 3, 4, 5, 6
+    MF_KIND, MF_OPI, MF_OPV, MF_OPS, MF_NLINES = 7, 8, 9, 10, 11
+
+    cb.emit(OP_FUNC, FN_ON_MAP_FRAME)
+    addr_map_frame = cb.pc
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "mfr_ret")
+
+    # Check SceneQuestMap.m_sceneStack.IsFinish
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, M_SQM_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "mfr_abort")
+
+    load_g(G_MAP_WAIT)
+    cb.emit_jump(OP_IFZ, "mfr_ret")
+
+    # Yield if battle / story / party screen / menu is on top of SceneQuestMap
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, M_SQM_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "mfr_ret")
+
+    # Poll every 8 frames (~7.5 Hz)
+    set_g_int(G_MAP_TICK, lambda: (load_g(G_MAP_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_MAP_TICK)
+    cb.emit(OP_PUSH, 8)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "mfr_ret")
+    set_g_int(G_MAP_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    # --- 1) Check party_command.r10 first (PartyBonus & Party formation) ---
+    push_dir_plus(S_PARTY_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "mfr_chk_mapcmd")
+
+    set_l_str(MF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_PARTY_CMD)
+    load_l(MF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_PARTY_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(MF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(MF_LINES)
+    load_l(MF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    set_l_int(MF_NLINES, lambda: (load_l(MF_LINES), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)))
+    load_l(MF_NLINES)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "mfr_chk_mapcmd")
+
+    set_l_int(
+        MF_SEQ,
+        lambda: (load_l(MF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(MF_SEQ)
+    load_g(G_MAP_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "mfr_chk_mapcmd")
+
+    set_l_int(
+        MF_NOPS,
+        lambda: (load_l(MF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(MF_K, lambda: cb.emit(OP_PUSH, 0))
+    set_l_int(MF_BASE, lambda: cb.emit(OP_PUSH, 2))
+    cb.label("mfr_op_loop")
+    load_l(MF_K)
+    load_l(MF_NOPS)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "mfr_op_done")
+    # Ensure base + 2 < n_lines
+    load_l(MF_BASE)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_ADD)
+    load_l(MF_NLINES)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "mfr_op_done")
+
+    set_l_int(
+        MF_KIND,
+        lambda: (load_l(MF_LINES), load_l(MF_BASE), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        MF_OPI,
+        lambda: (
+            load_l(MF_LINES),
+            load_l(MF_BASE),
+            cb.emit(OP_PUSH, 1),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1),
+        ),
+    )
+    set_l_str(
+        MF_OPS,
+        lambda: (
+            load_l(MF_LINES),
+            load_l(MF_BASE),
+            cb.emit(OP_PUSH, 2),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_A_REF),
+        ),
+    )
+
+    # op_kind == 1 -> g_partyBonus.SetUse(bool(op_s), op_i)
+    load_l(MF_KIND)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "mfr_op_chk2")
+    set_l_int(
+        MF_OPV,
+        lambda: (load_l(MF_OPS), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_g(G_PARTY_BONUS)
+    cb.emit(OP_PUSH, FN_PB_SET_USE)
+    load_l(MF_OPV)
+    load_l(MF_OPI)
+    cb.emit(OP_CALLMETHOD, 2)
+    cb.emit_jump(OP_JUMP, "mfr_op_next")
+
+    # op_kind == 2 -> g_party.SetCardIdAutoWithIndex(op_i, op_s)
+    cb.label("mfr_op_chk2")
+    load_l(MF_KIND)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "mfr_op_next")
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_SET_AUTO)
+    load_l(MF_OPI)
+    load_l(MF_OPS)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLMETHOD, 2)
+
+    cb.label("mfr_op_next")
+    set_l_int(MF_K, lambda: (load_l(MF_K), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    set_l_int(MF_BASE, lambda: (load_l(MF_BASE), cb.emit(OP_PUSH, 3), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "mfr_op_loop")
+
+    cb.label("mfr_op_done")
+    emit_method0_on_g(G_PARTY, FN_PARTY_RECALC)
+    cb.emit(OP_CALLFUNC, FN_DUMP_PARTY)
+    cb.emit(OP_RETURN)
+
+    # --- 2) Check map_command.r10 (single-path auto-advance) ---
+    cb.label("mfr_chk_mapcmd")
+    push_dir_plus(S_MAP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "mfr_ret")
+
+    set_l_str(MF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_MAP_CMD)
+    load_l(MF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_MAP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(MF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(MF_LINES)
+    load_l(MF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(MF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "mfr_ret")
+
+    set_l_int(
+        MF_SEQ,
+        lambda: (load_l(MF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        MF_ARG,
+        lambda: (load_l(MF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(MF_SEQ)
+    load_g(G_MAP_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "mfr_ret")
+
+    set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_MAP_IDLE)
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, FN_SQM_ONCLICK)
+    load_l(MF_ARG)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("mfr_abort")
+    set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    clear_ref_g(G_QUESTMAP)
+    cb.emit(OP_CALLFUNC, FN_WRITE_MAP_IDLE)
+    cb.label("mfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_MAP_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_map_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, mframe_locals, enc)
     )
 
     # =========================================================================
@@ -2512,7 +3369,64 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     set_g_int(G_RES_DUMPED, lambda: cb.emit(OP_PUSH, 0))
     cb.emit(OP_JUMP, sbr0_addr + 14)
 
-    # Finalize appended code & apply all 8 exact 6-byte JUMP patches
+    # 9. SceneQuestMap@0 prologue (`CALLMETHOD 0` calling SceneQuestMap@2 at +8)
+    sqm0_addr = ain.functions[FN_SQM_CTOR].address
+    expected_sqm0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SQM_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[sqm0_addr : sqm0_addr + 14]) != expected_sqm0:
+        raise ValueError(f"Unexpected SceneQuestMap@0 prologue at 0x{sqm0_addr:x}")
+    sqm0_patch_addr = sqm0_addr + 8
+    tramp_sqm0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_QUESTMAP, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_MAP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_MAP_IDLE)
+    cb.emit(OP_JUMP, sqm0_addr + 14)
+
+    # 10. SceneQuestMap@<lambda : SceneQuestMap@CreateSelection()...> tail (`CALLMETHOD 1; RETURN`)
+    sqm_ready_lambda = None
+    for fn in ain.functions:
+        if fn.name.startswith("SceneQuestMap@<lambda : SceneQuestMap@CreateSelection"):
+            sqm_ready_lambda = fn
+            break
+    if sqm_ready_lambda is None:
+        raise ValueError("Could not locate SceneQuestMap CreateSelection ready lambda")
+    expected_sqm_ready_tail = struct.pack("<Hi", OP_CALLMETHOD, 1) + struct.pack("<H", OP_RETURN)
+    sqm_ready_patch = -1
+    for off in range(sqm_ready_lambda.address, min(sqm_ready_lambda.address + 160, orig_code_len - 8)):
+        if bytes(orig_code[off : off + 8]) == expected_sqm_ready_tail:
+            sqm_ready_patch = off
+            break
+    if sqm_ready_patch == -1:
+        raise ValueError("Could not locate SceneQuestMap CreateSelection lambda tail CALLMETHOD 1; RETURN")
+    tramp_sqm_ready = cb.pc
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_CALLFUNC, FN_ON_MAP_READY)
+    cb.emit(OP_JUMP, sqm_ready_patch + 6)
+
+    # 11. SceneQuestMap@OnClickSelection (`PUSH FN_QMSV_DISABLE_BTN; CALLMETHOD 0`)
+    sqm_click_addr = ain.functions[FN_SQM_ONCLICK].address
+    expected_sqm_click = (
+        struct.pack("<Hi", OP_PUSH, FN_QMSV_DISABLE_BTN)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    sqm_click_patch = -1
+    for off in range(sqm_click_addr, min(sqm_click_addr + 120, orig_code_len - 12)):
+        if bytes(orig_code[off : off + 12]) == expected_sqm_click:
+            sqm_click_patch = off + 6  # exact 6-byte CALLMETHOD 0
+            break
+    if sqm_click_patch == -1:
+        raise ValueError("Could not locate SceneQuestMap@OnClickSelection DisableButton call")
+    tramp_sqm_click = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit(OP_CALLFUNC, FN_ON_MAP_BUSY)
+    cb.emit(OP_JUMP, sqm_click_patch + 6)
+
+    # Finalize appended code & apply all 11 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -2522,6 +3436,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, c_ready2_patch, OP_JUMP, tramp_card_ready2)
     struct.pack_into("<Hi", orig_code, c_click_patch, OP_JUMP, tramp_card_click)
     struct.pack_into("<Hi", orig_code, sbr0_patch_addr, OP_JUMP, tramp_sbr0)
+    struct.pack_into("<Hi", orig_code, sqm0_patch_addr, OP_JUMP, tramp_sqm0)
+    struct.pack_into("<Hi", orig_code, sqm_ready_patch, OP_JUMP, tramp_sqm_ready)
+    struct.pack_into("<Hi", orig_code, sqm_click_patch, OP_JUMP, tramp_sqm_click)
     new_code = bytes(orig_code) + appended_code
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
@@ -2539,7 +3456,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 13)
+        + struct.pack("<i", old_glob_cnt + 17)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -2576,13 +3493,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 13:
+    if len(verified.globals) != old_glob_cnt + 17:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 13,
+        "added_globals": 17,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {
@@ -2594,5 +3511,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "GetCardViewCollection@FadeIn": hex(c_ready2_patch),
             "GetCardViewCollection@OnClick": hex(c_click_patch),
             "SceneBattleResult@0": hex(sbr0_patch_addr),
+            "SceneQuestMap@0": hex(sqm0_patch_addr),
+            "SceneQuestMap@CreateSelectionLambda": hex(sqm_ready_patch),
+            "SceneQuestMap@OnClickSelection": hex(sqm_click_patch),
         },
     }

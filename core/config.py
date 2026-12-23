@@ -56,6 +56,10 @@ class EngineConfig(BaseModel):
     review_min_turns: int = Field(default=3, ge=1, le=20)
     # Post-battle card selection: False = read-only advisor in HUD (default); True = auto-click selected card
     enable_auto_pick_card: bool = False
+    # Quest map linear auto-advance: False = off (default); True = auto-click single-path routes, ALWAYS stop on forks
+    enable_auto_map_advance: bool = False
+    # Party bonus & formation management: False = read-only recommendation in HUD (default); True = auto-apply changes
+    enable_auto_party: bool = False
     # Persistent cross-battle Reflexion tactical memory (learns from battle reviews & overkill/treasure feedback)
     enable_tactical_memory: bool = True
     tactical_memory_dir: str = "memory"

@@ -77,7 +77,7 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnBInfoFrame"
+PATCH_MARKER_FUNC = "AutoRPG_OnPopupFrame"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
@@ -86,6 +86,7 @@ LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpResult",
     "AutoRPG_OnMapFrame",
     "AutoRPG_OnMapFrameV2",
+    "AutoRPG_OnBInfoFrame",
 )
 
 
@@ -304,6 +305,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_PARTY_CARD = s_idx("PARTY_CARD\t")
     S_CARD_IDLE = s_idx("CARD_IDLE\t")
     S_AUTO_RES_FLAG = s_idx("auto_result.flag")
+    S_AUTO_SKIP_FLAG = s_idx("auto_skip_summary.flag")
     S_RES_TMP = s_idx("result.tmp")
     S_RES_FILE = s_idx("result.r10")
     S_RESULT = s_idx("RESULT\t")
@@ -353,12 +355,21 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_BINFO_WAIT = orig_glob_count + 18
     G_BINFO_SEQ = orig_glob_count + 19
     G_BINFO_TICK = orig_glob_count + 20
+    G_NEWCARD = orig_glob_count + 21
+    G_NEWCARD_TICK = orig_glob_count + 22
+    G_MAPCARD = orig_glob_count + 23
+    G_MAPCARD_TICK = orig_glob_count + 24
+    G_SUMMARY = orig_glob_count + 25
+    G_SUMMARY_TICK = orig_glob_count + 26
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
     ST_SCENE_BINFO = sym.st("SceneBattleInformation")
     ST_SCENE_RESULT = sym.st("SceneBattleResult")
     ST_SCENE_GETCARD = sym.st("SceneGetCard")
     ST_SCENE_QUESTMAP = sym.st("SceneQuestMap")
+    ST_SCENE_NEWCARD = sym.st("ScenePlayerDetailNewCard")
+    ST_SCENE_MAPCARD = sym.st("SceneQuestMapGetCardDialog")
+    ST_SCENE_SUMMARY = sym.st("SceneSummary")
     ST_QUEST = sym.st("Quest")
     ST_QM_OBJECT = sym.st("QuestMapObject")
     ST_QM_PARAM = sym.st("QuestMapParamAccessor")
@@ -414,6 +425,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_binfo_waiting", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_binfo_seq", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_binfo_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_newcard", AinType(AIN_REF_STRUCT, ST_SCENE_NEWCARD, 0), -1, enc),
+            _pack_global_var("g_autorpg_newcard_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_mapcard", AinType(AIN_REF_STRUCT, ST_SCENE_MAPCARD, 0), -1, enc),
+            _pack_global_var("g_autorpg_mapcard_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_summary", AinType(AIN_REF_STRUCT, ST_SCENE_SUMMARY, 0), -1, enc),
+            _pack_global_var("g_autorpg_summary_tick", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -508,6 +525,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_LEADER_IS_EXIST = sym.fn("LeaderCard@IsExist", nr_args=0)
     FN_LEADER_CARD_ID = sym.fn("LeaderCard@CardId::get", nr_args=0)
     FN_LEADER_CARD_INST = sym.fn("LeaderCard@CardInstance::get", nr_args=0)
+    FN_LEADER_STATUS = sym.fn("LeaderCard@Status::get", nr_args=0)
+    FN_CS_ATK_GET = sym.fn("CommonStatus@Atk::get", nr_args=0)
     FN_LEADER_SKILLS = sym.fn("LeaderCard@Skills::get", nr_args=0)
     FN_LEADER_SKILL_CNT = sym.fn("LeaderCard@SkillCount::get", nr_args=0)
     FN_SC_IS_USED = sym.fn("SkillCounterValueCollection@IsUsed", nr_args=1)
@@ -533,6 +552,14 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SBI_RUN = sym.fn("SceneBattleInformation@Run", nr_args=0)
     FN_BIV_FADEIN = sym.fn("BattleInfoView@FadeIn", nr_args=0)
     FN_BIV_ONCLICK_START_ADD = sym.fn("BattleInfoView@OnClickStartEvent::add", nr_args=1)
+    FN_SNC_ADDCLICK = sym.fn("ScenePlayerDetailNewCard@AddClickEvent", nr_args=0)
+    FN_SNC_CLOSE = sym.fn("ScenePlayerDetailNewCard@Close", nr_args=0)
+    FN_SMC_CTOR = sym.fn("SceneQuestMapGetCardDialog@0", nr_args=2)
+    FN_SMC_INIT2 = sym.fn("SceneQuestMapGetCardDialog@2", nr_args=0)
+    FN_SMC_CLOSE = sym.fn("SceneQuestMapGetCardDialog@Close", nr_args=0)
+    FN_SSUM_CTOR = sym.fn("SceneSummary@0", nr_args=2)
+    FN_SSUM_INIT2 = sym.fn("SceneSummary@2", nr_args=0)
+    FN_SSUM_EXIT = sym.fn("SceneSummary@Exit", nr_args=1)
     FN_BR_TREASURE = sym.fn("BattleResult@GetTotalPerTreasure", nr_args=0)
     FN_BR_EXP = sym.fn("BattleResult@GetTotalExp", nr_args=0)
     FN_PCP_TREASURE_MISS = sym.fn("PlayerCommonParam@TreasureNotGetCount::get", nr_args=0)
@@ -644,6 +671,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
     M_SBR_IS_TREASURE = sym.member("SceneBattleResult", "m_isGetTreasure")
     M_SBI_IS_FINISH = sym.member("SceneBattleInformation", "m_isFinish")
+    M_SNC_STACK = sym.member("ScenePlayerDetailNewCard", "m_sceneStack")
+    M_SMC_STACK = sym.member("SceneQuestMapGetCardDialog", "m_sceneStack")
+    M_SMC_FADEOUT = sym.member("SceneQuestMapGetCardDialog", "m_isFadeOut")
+    M_SSUM_STACK = sym.member("SceneSummary", "m_sceneStack")
     M_SQM_STACK = sym.member("SceneQuestMap", "m_sceneStack")
     M_SQM_MAP = sym.member("SceneQuestMap", "m_map")
     M_SQM_SELS = sym.member("SceneQuestMap", "m_selections")
@@ -689,6 +720,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_DUMP_BINFO = orig_fn_count + 24
     FN_ON_BINFO_READY = orig_fn_count + 25
     FN_ON_BINFO_FRAME = orig_fn_count + 26
+    FN_ON_POPUP_FRAME = orig_fn_count + 27
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -1370,6 +1402,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_EQUALE)
     cb.emit_jump(OP_IFNZ, "ldr_next")
 
+    # Live in-battle LeaderCard.Status (exact CommonStatus.Atk used by PlayerAttackDamageCalculator!)
+    store_owned_ref_l(L_CS, lambda: emit_method0_on_l(L_LDR, FN_LEADER_STATUS))
+
     store_owned_ref_l(L_SKARR, lambda: emit_method0_on_l(L_LDR, FN_LEADER_SKILLS))
     store_owned_ref_l(L_SC, lambda: emit_method0_on_l(L_LDR, FN_LEADER_SKILL_CNT))
     set_l_int(L_M, lambda: (load_l(L_SKARR), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)))
@@ -1402,7 +1437,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_s(S_TAB)
     tf_write_clean(lambda: emit_method0_on_l(L_CARD, FN_CARD_VIEW_NAME))
     tf_write_s(S_TAB)
-    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ATK))
+    load_l(L_CS)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sk_atk_fallback")
+    tf_write_int(lambda: emit_method0_on_l(L_CS, FN_CS_ATK_GET))
+    cb.emit_jump(OP_JUMP, "sk_atk_done")
+    cb.label("sk_atk_fallback")
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_TOTAL_ATK))
+    cb.label("sk_atk_done")
     tf_write_s(S_TAB)
     tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_ID))
     tf_write_s(S_TAB)
@@ -1490,6 +1533,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     clear_ref_l(L_SC)
     clear_ref_l(L_SKARR)
     cb.label("ldr_next")
+    clear_ref_l(L_CS)
     clear_ref_l(L_CARD)
     clear_ref_l(L_LDR)
     set_l_int(L_I, lambda: (load_l(L_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
@@ -2024,6 +2068,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_RES_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_MAP_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_BINFO_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_POPUP_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -3912,7 +3957,148 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_BINFO_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_bi_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, bframe_locals, enc)
+        _pack_func_entry(addr_bi_frame, "AutoRPG_OnBInfoFrame", AinType(AIN_VOID, -1, 0), 0, bframe_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 27: AutoRPG_OnPopupFrame() -> void
+    #   Cleanly auto-dismisses non-interactive card popups when `auto_result.flag`
+    #   is present (`ScenePlayerDetailNewCard`, `SceneQuestMapGetCardDialog`),
+    #   and auto-skips previously seen event summaries (`SceneSummary`) ONLY when
+    #   the explicit opt-in `auto_skip_summary.flag` is present.
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_POPUP_FRAME)
+    addr_popup_frame = cb.pc
+
+    # --- 1) ScenePlayerDetailNewCard (new card showcase X close) ---
+    load_g(G_NEWCARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_chk_mapcard")
+    load_g(G_NEWCARD_TICK)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_newcard_clear")
+    load_g(G_NEWCARD)
+    cb.emit(OP_PUSH, M_SNC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "pf_newcard_clear")
+    load_g(G_NEWCARD)
+    cb.emit(OP_PUSH, M_SNC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "pf_chk_mapcard")
+    set_g_int(G_NEWCARD_TICK, lambda: (load_g(G_NEWCARD_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_NEWCARD_TICK)
+    cb.emit(OP_PUSH, 22)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_chk_mapcard")
+    set_g_int(G_NEWCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_RES_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "pf_chk_mapcard")
+    set_g_int(G_NEWCARD_TICK, lambda: cb.emit(OP_PUSH, -1))
+    load_g(G_NEWCARD)
+    cb.emit(OP_PUSH, FN_SNC_CLOSE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.label("pf_newcard_clear")
+    clear_ref_g(G_NEWCARD)
+    set_g_int(G_NEWCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    # --- 2) SceneQuestMapGetCardDialog (quest map card acquired popup) ---
+    cb.label("pf_chk_mapcard")
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_chk_summary")
+    load_g(G_MAPCARD_TICK)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_mapcard_clear")
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, M_SMC_FADEOUT)
+    cb.emit(OP_REF)
+    cb.emit_jump(OP_IFNZ, "pf_mapcard_clear")
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, M_SMC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "pf_mapcard_clear")
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, M_SMC_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "pf_chk_summary")
+    set_g_int(G_MAPCARD_TICK, lambda: (load_g(G_MAPCARD_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_MAPCARD_TICK)
+    cb.emit(OP_PUSH, 36)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_chk_summary")
+    set_g_int(G_MAPCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_RES_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "pf_chk_summary")
+    set_g_int(G_MAPCARD_TICK, lambda: cb.emit(OP_PUSH, -1))
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, FN_SMC_CLOSE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.label("pf_mapcard_clear")
+    clear_ref_g(G_MAPCARD)
+    set_g_int(G_MAPCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    # --- 3) SceneSummary (previously seen story skip screen; strictly opt-in!) ---
+    cb.label("pf_chk_summary")
+    load_g(G_SUMMARY)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_ret")
+    load_g(G_SUMMARY_TICK)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_summary_clear")
+    load_g(G_SUMMARY)
+    cb.emit(OP_PUSH, M_SSUM_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "pf_summary_clear")
+    load_g(G_SUMMARY)
+    cb.emit(OP_PUSH, M_SSUM_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "pf_ret")
+    set_g_int(G_SUMMARY_TICK, lambda: (load_g(G_SUMMARY_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_SUMMARY_TICK)
+    cb.emit(OP_PUSH, 18)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "pf_ret")
+    set_g_int(G_SUMMARY_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_SKIP_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "pf_ret")
+    set_g_int(G_SUMMARY_TICK, lambda: cb.emit(OP_PUSH, -1))
+    load_g(G_SUMMARY)
+    cb.emit(OP_PUSH, FN_SSUM_EXIT)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.label("pf_summary_clear")
+    clear_ref_g(G_SUMMARY)
+    set_g_int(G_SUMMARY_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    cb.label("pf_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_POPUP_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_popup_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
     )
 
     # =========================================================================
@@ -4141,7 +4327,64 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_BINFO_READY)
     cb.emit(OP_JUMP, sbi_patch_addr + 6)
 
-    # Finalize appended code & apply all 12 exact 6-byte JUMP patches
+    # 13. ScenePlayerDetailNewCard@<lambda : ScenePlayerDetailNewCard@Run...>
+    #     Locate `PUSH FN_SNC_ADDCLICK; CALLMETHOD 0` (fires AFTER RunAdv + FadeInObjects!)
+    snc_lambda = None
+    expected_snc_addclick = (
+        struct.pack("<Hi", OP_PUSH, FN_SNC_ADDCLICK)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    snc_patch_addr = -1
+    for fn in ain.functions:
+        if fn.name.startswith("ScenePlayerDetailNewCard@<lambda : ScenePlayerDetailNewCard@Run"):
+            snc_lambda = fn
+            for off in range(fn.address, min(fn.address + 240, orig_code_len - 12)):
+                if bytes(orig_code[off : off + 12]) == expected_snc_addclick:
+                    snc_patch_addr = off + 6  # exact 6-byte CALLMETHOD 0
+                    break
+            if snc_patch_addr != -1:
+                break
+    if snc_lambda is None or snc_patch_addr == -1:
+        raise ValueError("Could not locate ScenePlayerDetailNewCard@Run AddClickEvent call")
+    tramp_snc = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_NEWCARD, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_NEWCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, snc_patch_addr + 6)
+
+    # 14. SceneQuestMapGetCardDialog@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    smc0_addr = ain.functions[FN_SMC_CTOR].address
+    expected_smc0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SMC_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[smc0_addr : smc0_addr + 14]) != expected_smc0:
+        raise ValueError(f"Unexpected SceneQuestMapGetCardDialog@0 prologue at 0x{smc0_addr:x}")
+    smc0_patch_addr = smc0_addr + 8
+    tramp_smc0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_MAPCARD, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_MAPCARD_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, smc0_addr + 14)
+
+    # 15. SceneSummary@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    ssum0_addr = ain.functions[FN_SSUM_CTOR].address
+    expected_ssum0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SSUM_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[ssum0_addr : ssum0_addr + 14]) != expected_ssum0:
+        raise ValueError(f"Unexpected SceneSummary@0 prologue at 0x{ssum0_addr:x}")
+    ssum0_patch_addr = ssum0_addr + 8
+    tramp_ssum0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_SUMMARY, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_SUMMARY_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, ssum0_addr + 14)
+
+    # Finalize appended code & apply all 15 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -4155,6 +4398,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, sqm_ready_patch, OP_JUMP, tramp_sqm_ready)
     struct.pack_into("<Hi", orig_code, sqm_click_patch, OP_JUMP, tramp_sqm_click)
     struct.pack_into("<Hi", orig_code, sbi_patch_addr, OP_JUMP, tramp_sbi)
+    struct.pack_into("<Hi", orig_code, snc_patch_addr, OP_JUMP, tramp_snc)
+    struct.pack_into("<Hi", orig_code, smc0_patch_addr, OP_JUMP, tramp_smc0)
+    struct.pack_into("<Hi", orig_code, ssum0_patch_addr, OP_JUMP, tramp_ssum0)
     new_code = bytes(orig_code) + appended_code
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
@@ -4172,7 +4418,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 21)
+        + struct.pack("<i", old_glob_cnt + 27)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -4209,13 +4455,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 21:
+    if len(verified.globals) != old_glob_cnt + 27:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 21,
+        "added_globals": 27,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {
@@ -4231,5 +4477,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "SceneQuestMap@CreateSelectionLambda": hex(sqm_ready_patch),
             "SceneQuestMap@OnClickSelection": hex(sqm_click_patch),
             "SceneBattleInformation@Run": hex(sbi_patch_addr),
+            "ScenePlayerDetailNewCard@RunLambda": hex(snc_patch_addr),
+            "SceneQuestMapGetCardDialog@0": hex(smc0_patch_addr),
+            "SceneSummary@0": hex(ssum0_patch_addr),
         },
     }

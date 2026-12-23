@@ -60,6 +60,8 @@ class EngineConfig(BaseModel):
     enable_auto_map_advance: bool = False
     # Party bonus & formation management: False = read-only recommendation in HUD (default); True = auto-apply changes
     enable_auto_party: bool = False
+    # Opt-in auto-skip for already-seen story summary screens (`SceneSummary`); strictly OFF by default
+    enable_auto_skip_summary: bool = False
     # Persistent cross-battle Reflexion tactical memory (learns from battle reviews & overkill/treasure feedback)
     enable_tactical_memory: bool = True
     tactical_memory_dir: str = "memory"

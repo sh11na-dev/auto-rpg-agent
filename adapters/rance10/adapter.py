@@ -16,6 +16,9 @@ from adapters.bridge.adapter import FileBridgeAdapter
 from core.protocol import ActionCommand, AvailableAction, BattleState, Entity
 
 _COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
+_R10_LINEBREAK_RE = re.compile(
+    r"(?<=[\u3000-\u9fff\uff00-\uffef\)%>0-9])r(?=[\u3000\u4e00-\u9fff\u3001-\u303f▼◆★●■【\[])"
+)
 _SKILL_ID_RE = re.compile(r"^p(\d+)_s(\d+)$")
 _SWAP_ID_RE = re.compile(r"^swap_p(\d+)_(.+)$")
 
@@ -30,14 +33,17 @@ _ELEMENT_NAMES = {
 }
 
 _ACTION_PROC_NAMES = {
-    2: "物理(近)",
-    3: "物理(远)",
+    2: "物理(远)",
+    3: "物理(近)",
     4: "魔法",
 }
 
 
 def _strip_r10_tags(text: str) -> str:
-    return _COLOR_TAG_RE.sub("", text).strip()
+    cleaned = _COLOR_TAG_RE.sub("", text)
+    cleaned = _R10_LINEBREAK_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("\u3000", " ")
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
 
 
 def _decode_r10_bytes(raw: bytes) -> str:
@@ -933,6 +939,7 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_card_command_path = self.bridge_dir / "card_command.r10"
         self.r10_result_path = self.bridge_dir / "result.r10"
         self.r10_auto_result_flag = self.bridge_dir / "auto_result.flag"
+        self.r10_auto_skip_flag = self.bridge_dir / "auto_skip_summary.flag"
         self.r10_map_state_path = self.bridge_dir / "map_state.r10"
         self.r10_map_command_path = self.bridge_dir / "map_command.r10"
         self.r10_party_state_path = self.bridge_dir / "party_state.r10"
@@ -1068,10 +1075,14 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
 
     def detach(self) -> None:
         self.set_auto_advance_result(False)
-        super().detach()
+        self.set_auto_skip_summary(False)
+        self._attached = False
+        close_fn = getattr(super(), "close", None)
+        if callable(close_fn):
+            close_fn()
 
     def set_auto_advance_result(self, enabled: bool) -> None:
-        """Toggle opt-in auto-click through SceneBattleResult -> SceneGetCard (only when auto-pick is on & unpaused)."""
+        """Toggle opt-in auto-click through SceneBattleResult -> SceneGetCard & new-card popups."""
         try:
             if enabled:
                 self.bridge_dir.mkdir(parents=True, exist_ok=True)
@@ -1080,6 +1091,19 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
             else:
                 if self.r10_auto_result_flag.exists():
                     self.r10_auto_result_flag.unlink()
+        except OSError:
+            pass
+
+    def set_auto_skip_summary(self, enabled: bool) -> None:
+        """Toggle opt-in auto-skip for previously seen story events (`SceneSummary@Exit(true)`)."""
+        try:
+            if enabled:
+                self.bridge_dir.mkdir(parents=True, exist_ok=True)
+                if not self.r10_auto_skip_flag.exists():
+                    self.r10_auto_skip_flag.write_text("1\n", encoding="ascii")
+            else:
+                if self.r10_auto_skip_flag.exists():
+                    self.r10_auto_skip_flag.unlink()
         except OSError:
             pass
 

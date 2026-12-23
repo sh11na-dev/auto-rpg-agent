@@ -103,6 +103,7 @@ class TacticalOverlayWindow:
         self._auto_pick_var = tk.BooleanVar(value=bool(engine.config.enable_auto_pick_card))
         self._auto_map_var = tk.BooleanVar(value=bool(engine.config.enable_auto_map_advance))
         self._auto_party_var = tk.BooleanVar(value=bool(engine.config.enable_auto_party))
+        self._auto_skip_var = tk.BooleanVar(value=bool(engine.config.enable_auto_skip_summary))
 
         self._build_ui()
         self._win32_hwnd: Optional[int] = None
@@ -298,7 +299,23 @@ class TacticalOverlayWindow:
             bd=0,
             highlightthickness=0,
         )
-        auto_party_chk.pack(side=tk.LEFT)
+        auto_party_chk.pack(side=tk.LEFT, padx=(0, 8))
+
+        auto_skip_chk = tk.Checkbutton(
+            opt_bar,
+            text="跳已看剧情",
+            variable=self._auto_skip_var,
+            command=self._on_toggle_auto_skip,
+            bg=self.CARD_BG,
+            fg=self.MUTED,
+            selectcolor=self.INPUT_BG,
+            activebackground=self.CARD_BG,
+            activeforeground=self.TEXT,
+            font=self._font_small,
+            bd=0,
+            highlightthickness=0,
+        )
+        auto_skip_chk.pack(side=tk.LEFT)
 
         # Live AI commentary & review text feed
         feed_frame = tk.Frame(self._body, bg=self.BG)
@@ -438,6 +455,9 @@ class TacticalOverlayWindow:
     def _on_toggle_auto_party(self) -> None:
         self.engine.set_auto_party_enabled(bool(self._auto_party_var.get()))
 
+    def _on_toggle_auto_skip(self) -> None:
+        self.engine.set_auto_skip_summary_enabled(bool(self._auto_skip_var.get()))
+
     def _on_send_directive(self) -> None:
         text = self._entry.get().strip()
         if not text:
@@ -462,6 +482,7 @@ class TacticalOverlayWindow:
         self._auto_pick_var.set(bool(snap.get("enable_auto_pick_card")))
         self._auto_map_var.set(bool(snap.get("enable_auto_map_advance")))
         self._auto_party_var.set(bool(snap.get("enable_auto_party")))
+        self._auto_skip_var.set(bool(snap.get("enable_auto_skip_summary")))
 
         st = snap.get("state")
         if st:

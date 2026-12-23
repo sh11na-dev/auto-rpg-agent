@@ -426,6 +426,7 @@ class BattleSessionService:
         pick_index: int = 0,
         party_ops: Optional[List[List[Any]]] = None,
         auto_result: Optional[bool] = None,
+        auto_skip_summary: Optional[bool] = None,
         wait_seconds: float = 4.0,
     ) -> Dict[str, Any]:
         """Execute a non-battle dungeon/prep action (`start_battle`, `advance_map`, `pick_card`, `apply_party_ops`, `set_auto_result`)."""
@@ -436,6 +437,11 @@ class BattleSessionService:
             sync_fn = getattr(self._adapter, "set_auto_advance_result", None)
             if callable(sync_fn):
                 sync_fn(bool(auto_result))
+
+        if auto_skip_summary is not None:
+            skip_fn = getattr(self._adapter, "set_auto_skip_summary", None)
+            if callable(skip_fn):
+                skip_fn(bool(auto_skip_summary))
 
         parsed_ops: List[tuple[int, int, str]] = []
         for op in party_ops or []:

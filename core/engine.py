@@ -138,6 +138,11 @@ class BattleEngine:
             with self._lock:
                 enabled = bool(self.config.enable_auto_pick_card) and (not self._paused)
             sync_fn(enabled)
+        skip_fn = getattr(self.adapter, "set_auto_skip_summary", None)
+        if callable(skip_fn):
+            with self._lock:
+                skip_enabled = bool(self.config.enable_auto_skip_summary) and (not self._paused)
+            skip_fn(skip_enabled)
 
     def _on_resumed_from_pause(self) -> None:
         with self._lock:
@@ -235,6 +240,11 @@ class BattleEngine:
                 # Allow re-evaluating & applying pending party/bonus recommendations immediately
                 self._last_party_fingerprint = None
                 self._last_party_handled_seq = None
+
+    def set_auto_skip_summary_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.config.enable_auto_skip_summary = bool(enabled)
+        self._sync_adapter_auto_result()
 
     def poll_party_and_bonus(self) -> Optional[Dict[str, Any]]:
         """Evaluate PartyBonus allocation & Party Formation on QuestMap (at most once per map node)."""
@@ -1229,6 +1239,7 @@ class BattleEngine:
                 "enable_auto_pick_card": self.config.enable_auto_pick_card,
                 "enable_auto_map_advance": self.config.enable_auto_map_advance,
                 "enable_auto_party": self.config.enable_auto_party,
+                "enable_auto_skip_summary": self.config.enable_auto_skip_summary,
                 "directives": {
                     "persistent": self._persistent_directive,
                     "one_turn_queue": list(self._one_turn_directives),
@@ -1513,6 +1524,9 @@ class BattleEngine:
             sync_fn = getattr(self.adapter, "set_auto_advance_result", None)
             if callable(sync_fn):
                 sync_fn(False)
+            skip_fn = getattr(self.adapter, "set_auto_skip_summary", None)
+            if callable(skip_fn):
+                skip_fn(False)
 
         if active_battle_had_steps and not self.adapter.is_in_battle() and self.config.enable_post_battle_review:
             outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")

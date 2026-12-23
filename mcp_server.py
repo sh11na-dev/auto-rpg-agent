@@ -155,6 +155,7 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         pick_index: int = 0,
         party_ops: Optional[List[List[Any]]] = None,
         auto_result: Optional[bool] = None,
+        auto_skip_summary: Optional[bool] = None,
         wait_seconds: float = 4.0,
     ) -> Dict[str, Any]:
         return svc.advance_world(
@@ -164,6 +165,7 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             pick_index=pick_index,
             party_ops=party_ops,
             auto_result=auto_result,
+            auto_skip_summary=auto_skip_summary,
             wait_seconds=wait_seconds,
         )
 

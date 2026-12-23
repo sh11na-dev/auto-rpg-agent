@@ -502,8 +502,8 @@ def test_rance10_extended_multipliers_elements_weakness_and_race_effectiveness(t
             "HEADER\t12\t3\t1\t5\t8\t3\t2\t6\t15\t4",
             "ALLY\t6000\t8000\t1500\t20\t10\t10\t10\t0\t0\t0\t0\t0\t0",
             "ENEMY\t魔人凯布利斯\t50000\t60000\t1200\t20\t0\t0\t20\t1\t1\t魔人",
-            # Physical melee skill (proc=2, is_atk=1), card_elem=1(炎 -> weak point match!), ratio=2.00, race_match=1, heal=0, sk_elem=0
-            "SKILL\t0\t0\t兰斯\t1000\t101\t兰斯斩\t2\t1\t1\t100\t0\t0\t强力斩击\t1\t2\t1\t2.00\t1\t0\t0",
+            # Physical melee skill (proc=3, is_atk=1), card_elem=1(炎 -> weak point match!), ratio=2.00, race_match=1, heal=0, sk_elem=0
+            "SKILL\t0\t0\t兰斯\t1000\t101\t兰斯斩\t2\t1\t1\t100\t0\t0\t强力斩击\t1\t3\t1\t2.00\t1\t0\t0",
             # Magic skill (proc=4, is_atk=1), card_elem=0(无), sk_elem=1(炎 -> composite weak point match!), ratio=1.50, race_match=0
             "SKILL\t1\t0\t希露\t800\t201\t烈焰魔法\t1\t1\t1\t100\t0\t0\t火焰魔法\t0\t4\t1\t1.50\t0\t0\t1",
             # Heal skill (proc=1, is_atk=0), heal_pct=30
@@ -787,3 +787,49 @@ def test_rance10_battle_info_prebattle_start_and_mcp_world_control(tmp_path: Pat
     assert (bridge_dir / "auto_result.flag").exists()
     bcmd = (bridge_dir / "binfo_command.r10").read_bytes().decode("gbk").splitlines()
     assert bcmd == ["3", "1", "2", "1", "5", "1", "2", "1", "Lv35 希露"]
+
+
+def test_rance10_action_proc_melee_ranged_text_cleanup_and_auto_skip_flag(tmp_path: Path):
+    from adapters.rance10.adapter import _strip_r10_tags
+
+    # Inline 'r' linebreak cleanup preserves English text
+    assert _strip_r10_tags("魔法(1倍)r\u3000▼燃烧 20%r\u3000对魔法生物") == "魔法(1倍) ▼燃烧 20% 对魔法生物"
+    assert _strip_r10_tags("我去侦察过了r这边这条路是安全的") == "我去侦察过了 这边这条路是安全的"
+    assert _strip_r10_tags("Normal 100% rate") == "Normal 100% rate"
+
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    tsv = "\n".join(
+        [
+            "HEADER\t1\t1\t0\t2\t3\t2\t0\t1\t0\t10\t0\t13",
+            "ALLY\t20000\t20000\t5000\t30\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0",
+            "ENEMY\t怪物杂兵\t13500\t13500\t1000\t0\t0\t0\t0\t1\t1\t怪物",
+            # action_proc=3 -> 物理(近), action_proc=2 -> 物理(远), action_proc=4 -> 魔法
+            "SKILL\t0\t0\tLv42 兰斯\t5800\t101\t突击－零－\t0\t1\t1\t100\t0\t0\t攻击(1倍)\t0\t3\t1\t1.00\t0\t0\t0",
+            "SKILL\t1\t0\t荷鲁斯 超力\t4200\t102\t远程攻击\t1\t1\t1\t100\t0\t0\t攻击(1倍)(远程)r\u3000命中率 +25%\t5\t2\t1\t1.00\t0\t0\t0",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    state = adapter.read_state()
+    a0 = next(a for a in state.available_actions if a.action_id == "p0_s0")
+    a1 = next(a for a in state.available_actions if a.action_id == "p1_s0")
+    assert "物理(近)" in a0.description
+    assert "ATK=5800" in a0.description
+    assert "物理(远)" in a1.description
+    assert "r " not in a1.description and "(远程) 命中率 +25%" in a1.description
+
+    # Opt-in auto_skip_summary.flag lifecycle (OFF by default, removed on pause or detach)
+    router = DecisionRouter(RoutingConfig(strategy="heuristic"), fast_model="deepseek-chat", smart_model="deepseek-chat")
+    engine = BattleEngine(adapter=adapter, router=router, config=EngineConfig())
+    assert not (bridge_dir / "auto_skip_summary.flag").exists()
+    engine.set_auto_skip_summary_enabled(True)
+    assert (bridge_dir / "auto_skip_summary.flag").exists()
+    engine.set_paused(True)
+    assert not (bridge_dir / "auto_skip_summary.flag").exists()
+    engine.set_paused(False)
+    assert (bridge_dir / "auto_skip_summary.flag").exists()
+    adapter.detach()
+    assert not (bridge_dir / "auto_skip_summary.flag").exists()

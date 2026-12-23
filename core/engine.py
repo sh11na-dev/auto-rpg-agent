@@ -138,21 +138,41 @@ class BattleEngine:
                 enabled = bool(self.config.enable_auto_pick_card) and (not self._paused)
             sync_fn(enabled)
 
-    def set_paused(self, paused: bool) -> None:
+    def _on_resumed_from_pause(self) -> None:
         with self._lock:
+            if self.config.enable_auto_party and (
+                self.last_party_advice is None or not self.last_party_advice.get("applied")
+            ):
+                self._last_party_handled_seq = None
+                self._last_party_fingerprint = None
+            if self.config.enable_auto_map_advance and (
+                self.last_map_alert is None or self.last_map_alert.get("kind") != "fork"
+            ):
+                self._last_handled_map_seq = None
+
+    def set_paused(self, paused: bool) -> None:
+        was_paused = False
+        with self._lock:
+            was_paused = self._paused
             self._paused = paused
             if paused:
                 self._planned_queue.clear()
                 self._planned_turn_key = None
+        if was_paused and not paused:
+            self._on_resumed_from_pause()
         self._sync_adapter_auto_result()
 
     def toggle_pause(self) -> bool:
+        was_paused = False
         with self._lock:
+            was_paused = self._paused
             self._paused = not self._paused
             if self._paused:
                 self._planned_queue.clear()
                 self._planned_turn_key = None
             res = self._paused
+        if was_paused and not res:
+            self._on_resumed_from_pause()
         self._sync_adapter_auto_result()
         return res
 
@@ -260,15 +280,34 @@ class BattleEngine:
             auto_party = bool(self.config.enable_auto_party) and (not self._paused)
             persistent_dir = self._persistent_directive
 
-        # Only trigger LLM/advisor when there is a meaningful opportunity:
-        # unspent bonus points, fillable empty party slot, or quest/roster changed
-        if bonus_avail_pts <= 0 and not has_fillable_empty_slot and self._last_party_fingerprint is not None:
+        # Pre-battle necessity gate: ONLY invoke advisor when something actionable changed:
+        #   1) unspent PartyBonus points, 2) fillable empty party slot,
+        #   3) new quest advantageous elements, or 4) newly acquired deployable card in pool.
+        need_reasons: List[str] = []
+        if bonus_avail_pts > 0:
+            need_reasons.append(f"有{bonus_avail_pts}点未分配部队加成")
+        if has_fillable_empty_slot:
+            need_reasons.append("有空余出战槽位")
+        prev_adv = ""
+        prev_pool = ""
+        if self._last_party_fingerprint is not None:
             prev_parts = self._last_party_fingerprint.split("|")
-            if len(prev_parts) >= 5 and prev_parts[3] == str(tuple(adv_elems)) and prev_parts[4] == str(pool_ids):
-                with self._lock:
-                    self._last_party_fingerprint = fp
-                    self._last_party_handled_seq = seq
-                return None
+            if len(prev_parts) >= 5:
+                prev_adv, prev_pool = prev_parts[3], prev_parts[4]
+        if self._last_party_fingerprint is None:
+            if not need_reasons:
+                need_reasons.append("首次进入副本评估阵容")
+        else:
+            if prev_adv != str(tuple(adv_elems)):
+                need_reasons.append("副本有利属性变化")
+            if prev_pool != str(pool_ids):
+                need_reasons.append("卡池新增可用角色")
+
+        if not need_reasons:
+            with self._lock:
+                self._last_party_fingerprint = fp
+                self._last_party_handled_seq = seq
+            return None
 
         with self._lock:
             self._last_party_fingerprint = fp
@@ -304,6 +343,7 @@ class BattleEngine:
         bonus_by_idx = {int(b["index"]): b for b in bonuses}
 
         lines = [
+            f"触发战前编队检查原因: {'、'.join(need_reasons)}",
             f"当前副本: {map_snap.get('quest_name', '')} | 地点: {map_snap.get('place_name', '')}",
             f"副本有利属性: {', '.join(adv_elems) if adv_elems else '无特定'}",
             f"部队等级={party_snap.get('party_rank', 0)} | 出战位数={avail_slots} | 部队加成可用点数={bonus_avail_pts}/{party_snap.get('bonus_total_pts', 0)}",

@@ -52,7 +52,7 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
     @server.tool(
         name="attach_game",
         description=(
-            "Attach AutoRPG-Agent to a target RPG adapter ('mock_rpg', 'bridge', 'rpgmaker', or 'dcss'). "
+            "Attach AutoRPG-Agent to a target RPG adapter ('mock_rpg', 'bridge', 'rpgmaker', 'rance10', or 'dcss'). "
             "Returns game_rules, supports_turn_plan, and initial battle readiness."
         ),
     )
@@ -150,13 +150,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument(
         "--adapter",
-        choices=["mock_rpg", "bridge", "rpgmaker", "dcss"],
+        choices=["mock_rpg", "bridge", "rpgmaker", "rance10", "dcss"],
         default=None,
         help="Optional adapter to pre-attach immediately at startup",
     )
     parser.add_argument("--boss", action="store_true", help="Pre-attach mock_rpg in Boss mode")
-    parser.add_argument("--bridge-dir", default="./bridge_io", help="Bridge directory when using --adapter bridge/rpgmaker")
-    parser.add_argument("--game-dir", default=None, help="Game root directory when using --adapter rpgmaker")
+    parser.add_argument("--bridge-dir", default="./bridge_io", help="Bridge directory when using --adapter bridge/rpgmaker/rance10")
+    parser.add_argument("--game-dir", default=None, help="Game root directory when using --adapter rpgmaker/rance10")
     parser.add_argument("--dcss-seed", type=int, default=42, help="Seed when using --adapter dcss")
     parser.add_argument("--delay", type=float, default=0.0, help="Action delay seconds")
     parser.add_argument(

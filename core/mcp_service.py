@@ -308,6 +308,8 @@ class BattleSessionService:
         if self.config.engine.action_delay_seconds > 0:
             self._sleep_fn(self.config.engine.action_delay_seconds)
 
+        self._wait_for_live_animation()
+
         return {
             "ok": True,
             "action_id": cmd.action_id,
@@ -315,6 +317,28 @@ class BattleSessionService:
             "target_id": cmd.target_id,
             "turn": enriched.turn,
         }
+
+    def _wait_for_live_animation(self, max_wait_seconds: float = 15.0, poll_seconds: float = 0.2) -> None:
+        """Wait for live bridge adapters (e.g. Rance 10) to finish playing an action/enemy animation."""
+        if self._adapter is None:
+            return
+        anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
+        if not callable(anim_fn):
+            return
+
+        # Give the game loop up to 1.5s to pick up command.r10 and enter animation or produce next seq
+        deadline = time.monotonic() + max_wait_seconds
+        pickup_deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            if self._adapter.is_in_battle():
+                return
+            if anim_fn():
+                self._sleep_fn(poll_seconds)
+                continue
+            if time.monotonic() < pickup_deadline:
+                self._sleep_fn(poll_seconds)
+                continue
+            return
 
     def execute_action(
         self,

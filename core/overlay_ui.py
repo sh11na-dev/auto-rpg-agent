@@ -465,12 +465,23 @@ class TacticalOverlayWindow:
                         self._feed.insert(tk.END, f"  {body}\n", "body")
 
             if last_rev:
+                res_info = last_rev.get("battle_result") or {}
+                res_tail = ""
+                if res_info:
+                    box_s = "掉箱✓" if res_info.get("got_treasure") else "未掉箱"
+                    res_tail = f" · 超杀{res_info.get('overkill_pct', 0)}% · 宝箱率{res_info.get('treasure_pct', 0)}%({box_s})"
                 self._feed.insert(
                     tk.END,
-                    f"\n★ 战后复盘 ({last_rev['turns']}回合/{last_rev['steps']}步 · {last_rev['outcome']})\n",
+                    f"\n★ 战后复盘 ({last_rev['turns']}回合/{last_rev['steps']}步{res_tail})\n",
                     "review_title",
                 )
                 self._feed.insert(tk.END, f"{last_rev['summary_text']}\n", "body")
+                if last_rev.get("learned_lesson"):
+                    self._feed.insert(
+                        tk.END,
+                        f"  🧠 写入经验本: {last_rev['learned_lesson']}\n",
+                        "card_title",
+                    )
 
             if card_adv:
                 mode_lbl = "已自动选卡" if card_adv.get("auto_picked") else "选卡建议(请手动点选)"

@@ -7,6 +7,7 @@
     "critical_bonus_pct": 100,
     "status_element_synergy_pct": 100,
     "weakened_bonus_pct": 20,
+    "overkill_treasure_tip": "超出敌方剩余HP的溢伤（超杀）越高，非Boss战后宝箱掉落概率越高；斩杀回合可在安全前提下先叠连击再用高倍率技收尾。",
     "note": "弱点/种族特攻/必杀/连击Combo/异常联动/弱体均在最终加成区加算（例如弱点+种族特攻=+200%，总计3倍）。属性体系为：无/炎/冰/雷/光/暗，角色属性与技能附加属性可构成复合属性。"
   },
   "statuses": {

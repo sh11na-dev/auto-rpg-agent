@@ -18,6 +18,7 @@ from core.config import AppConfig, load_config
 from core.console_server import start_console_server
 from core.engine import BattleEngine, BattleReview, StepResult
 from core.llm_client import OpenAICompatibleLLMClient
+from core.memory import TacticalMemory
 from core.protocol import BattleState
 from core.router import DecisionRouter
 
@@ -53,9 +54,19 @@ def build_adapter(args: argparse.Namespace) -> BaseAdapter:
 def render_review(review: BattleReview) -> None:
     """Display the optional post-battle tactical review in the terminal."""
     cost_part = f" | Cost: ${review.cost_usd:.4f}" if review.cost_usd > 0 else ""
+    body = review.summary_text
+    if review.battle_result:
+        br = review.battle_result
+        box_s = "是" if br.get("got_treasure") else "否"
+        body = (
+            f"[dim]实测结算: 超杀 {br.get('overkill_pct', 0)}% | 宝箱率 {br.get('treasure_pct', 0)}% | 掉箱: {box_s}[/]\n"
+            + body
+        )
+    if review.learned_lesson:
+        body += f"\n[bold yellow]🧠 已写入经验本:[/] {review.learned_lesson}"
     console.print(
         Panel(
-            review.summary_text,
+            body,
             title=f"战后复盘评价 · {review.battle_id} ({review.turns} 回合 / {review.steps} 步{cost_part})",
             border_style="magenta",
         )
@@ -289,12 +300,23 @@ def cli(argv: Optional[list[str]] = None) -> int:
         llm_client=llm_client,
         allow_heuristic_fallback=True,
     )
+    tactical_memory = None
+    if config.engine.enable_tactical_memory and adapter.name != "mock_rpg":
+        mem_path = Path(config.engine.tactical_memory_dir) / f"{adapter.name}_lessons.json"
+        tactical_memory = TacticalMemory(
+            path=mem_path,
+            adapter_name=adapter.name,
+            max_global_lessons=config.engine.max_global_lessons,
+            max_enemy_lessons=config.engine.max_enemy_lessons,
+        )
+
     engine = BattleEngine(
         adapter=adapter,
         router=router,
         config=config.engine,
         llm_client=llm_client,
         knowledge_config=config.knowledge,
+        tactical_memory=tactical_memory,
         on_step=render_step,
         on_review=render_review,
         on_card_advice=render_card_advice,

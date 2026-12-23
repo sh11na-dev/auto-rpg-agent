@@ -545,3 +545,90 @@ def test_rance10_extended_multipliers_elements_weakness_and_race_effectiveness(t
     assert a2 is not None
     assert a2.category == "heal"
     assert "回复=30%最大HP(≈2400)" in a2.description
+
+
+def test_tactical_memory_reflexion_and_overkill_result_feedback(tmp_path: Path):
+    from core.memory import TacticalMemory
+
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    mem_path = tmp_path / "rance10_lessons.json"
+    memory = TacticalMemory(path=mem_path, adapter_name="rance10")
+
+    # Battle 1 snapshot with lethal overkill preview + treasure find stats
+    tsv = "\n".join(
+        [
+            "HEADER\t1\t1\t0\t3\t6\t2\t1\t1\t10\t2",
+            "ALLY\t5000\t5000\t1200\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t25\t2",
+            "ENEMY\t哈尼王\t2000\t4000\t300\t0\t0\t0\t0\t1\t1\t哈尼",
+            "SKILL\t0\t0\t兰斯\t1500\t101\t兰斯斩\t2\t1\t1\t100\t0\t0\t斩击\t1\t2\t1\t2.00\t0\t0\t0",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+    # Ground-truth SceneBattleResult dump: enemy_hp=-3000 (overkill=75%), treasure_pct=65%, missed chest!
+    res_tsv = "RESULT\t1\t哈尼王\t0\t1\t-3000\t4000\t65\t0\t450\nEND\n"
+    (bridge_dir / "result.r10").write_bytes(res_tsv.encode("gbk"))
+
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    state1 = adapter.read_state()
+    assert "连续未掉箱=2场" in state1.extra_context
+    assert "可斩杀,超杀+" in state1.get_action("p0_s0").description
+
+    parsed_res = adapter.read_battle_result()
+    assert parsed_res is not None
+    assert parsed_res["overkill_dmg"] == 3000
+    assert parsed_res["overkill_pct"] == 75
+    assert parsed_res["treasure_pct"] == 65
+    assert parsed_res["got_treasure"] is False
+    # Same result seq should not fire twice
+    assert adapter.read_battle_result() is None
+
+    class _StubReflexionLLM(_StubReviewLLM):
+        def review_battle_with_lesson(self, battle_summary, model, game_rules="", existing_memory=""):
+            self.review_calls.append(battle_summary)
+            return (
+                "评分：B。宝箱率仅65%未掉箱，斩杀回合应先叠连击再打出更高超杀。",
+                "global",
+                "非Boss战斩杀回合若有富余AP，优先叠连击再用高倍率技收尾冲超杀提高宝箱率。",
+                TokenUsage(prompt_tokens=160, completion_tokens=50, total_tokens=210),
+            )
+
+    stub_llm = _StubReflexionLLM()
+    router = DecisionRouter(RoutingConfig(strategy="fast_llm"), fast_model="deepseek-chat", smart_model="deepseek-chat", llm_client=stub_llm)
+    engine = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(
+            enable_turn_plan=False,
+            enable_post_battle_review=True,
+            review_only_notable_battles=True,
+        ),
+        llm_client=stub_llm,
+        tactical_memory=memory,
+    )
+    assert engine.step() is not None
+    # Missed treasure with treasure_pct < 85% triggers Reflexion learning review even for grade=1 mob!
+    rev = engine.generate_battle_review("victory", battle_result=parsed_res)
+    assert rev is not None
+    assert "超杀溢伤: 3000 (75%)" in stub_llm.review_calls[0]
+    assert rev.learned_lesson is not None and "超杀" in rev.learned_lesson
+    assert mem_path.exists()
+
+    # Battle 2: reload memory from disk and verify lesson + empirical enemy stats are injected into prompt!
+    memory2 = TacticalMemory(path=mem_path, adapter_name="rance10")
+    (bridge_dir / "state.r10").write_bytes((tsv.replace("HEADER\t1\t", "HEADER\t2\t") + "\n").encode("gbk"))
+    engine2 = BattleEngine(
+        adapter=adapter,
+        router=router,
+        config=EngineConfig(enable_turn_plan=False),
+        llm_client=stub_llm,
+        tactical_memory=memory2,
+    )
+    assert engine2.step() is not None
+    ctx2 = stub_llm.seen_extra_contexts[-1]
+    assert "实战经验本·全局心得" in ctx2
+    assert "超杀提高宝箱率" in ctx2
+    assert "历史交手1次" in ctx2
+    assert "掉箱0/1次" in ctx2

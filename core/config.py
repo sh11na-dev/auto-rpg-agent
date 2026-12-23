@@ -56,6 +56,11 @@ class EngineConfig(BaseModel):
     review_min_turns: int = Field(default=3, ge=1, le=20)
     # Post-battle card selection: False = read-only advisor in HUD (default); True = auto-click selected card
     enable_auto_pick_card: bool = False
+    # Persistent cross-battle Reflexion tactical memory (learns from battle reviews & overkill/treasure feedback)
+    enable_tactical_memory: bool = True
+    tactical_memory_dir: str = "memory"
+    max_global_lessons: int = Field(default=8, ge=1, le=20)
+    max_enemy_lessons: int = Field(default=3, ge=1, le=10)
 
 
 class RuntimeConfig(BaseModel):

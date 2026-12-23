@@ -96,6 +96,8 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
 
     ally_hp, ally_max_hp = 1, 1
     ally_patk, ally_matk = 0, 0
+    ally_treasure_pct = 0
+    treasure_miss_streak = 0
     ally_stats: List[str] = []
     enemy_name = "敌方单位"
     enemy_type_str = ""
@@ -135,6 +137,12 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                     ("自动回复%", _i(parts[12])),
                     ("命中+", _i(parts[13])),
                 ]
+                if len(parts) >= 15:
+                    ally_treasure_pct = _i(parts[14])
+                    if ally_treasure_pct:
+                        stat_pairs.append(("寻宝%", ally_treasure_pct))
+                if len(parts) >= 16:
+                    treasure_miss_streak = _i(parts[15])
                 ally_stats = [f"{k}={v}" for k, v in stat_pairs if v != 0]
         elif tag == "ENEMY" and len(parts) >= 4:
             enemy_name = _strip_r10_tags(parts[1]) or "敌方单位"
@@ -277,7 +285,15 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                             + (combo * 0.10)
                         )
                         est_dmg = max(1, int(round(card_atk * atk_ratio * atk_mult * def_mult * final_add)))
-                        extra_desc_parts.append(f"预估单段伤≈{est_dmg}")
+                        if enemy_hp > 0 and est_dmg >= enemy_hp:
+                            overkill_extra = est_dmg - enemy_hp
+                            ok_pct = int(round(overkill_extra * 100.0 / max(1, enemy_max_hp)))
+                            extra_desc_parts.append(f"预估单段伤≈{est_dmg}(可斩杀,超杀+{ok_pct}%)")
+                        elif enemy_hp <= 0:
+                            ok_pct = int(round(est_dmg * 100.0 / max(1, enemy_max_hp)))
+                            extra_desc_parts.append(f"预估单段伤≈{est_dmg}(追击超杀+{ok_pct}%)")
+                        else:
+                            extra_desc_parts.append(f"预估单段伤≈{est_dmg}")
                 elif heal_pct > 0:
                     est_heal = int(round(ally_max_hp * heal_pct / 100.0))
                     extra_desc_parts.append(f"回复={heal_pct}%最大HP(≈{est_heal})")
@@ -362,6 +378,17 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     ctx_parts = []
     if party_rank or item_star or enemy_grade:
         ctx_parts.append(f"部队等级={party_rank}, 装备星级={item_star}, 敌方阶位={enemy_grade}")
+    if enemy_hp <= 0:
+        cur_ok_dmg = abs(enemy_hp)
+        cur_ok_pct = int(round(cur_ok_dmg * 100.0 / max(1, enemy_max_hp)))
+        ctx_parts.append(
+            f"★全灭追击超杀阶段：敌方已阵亡，当前累计超杀溢伤={cur_ok_dmg}({cur_ok_pct}%)，继续用剩余0费/高伤技能追击可进一步拉高宝箱掉落率！"
+        )
+    elif not is_boss and (ally_treasure_pct or treasure_miss_streak):
+        ctx_parts.append(
+            f"寻宝状态：部队寻宝+{ally_treasure_pct}%"
+            + (f"，连续未掉箱={treasure_miss_streak}场（本场尽量打出高超杀提升宝箱率）" if treasure_miss_streak else "")
+        )
     if ally_stats:
         ctx_parts.append("我方实战面板: " + ", ".join(ally_stats))
     if enemy_stats:
@@ -394,12 +421,17 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 id="enemy_0",
                 name=enemy_name,
                 side="enemy",
-                hp=enemy_hp,
+                hp=max(0, enemy_hp),
                 max_hp=enemy_max_hp,
                 shield=0,
                 buffs=enemy_buffs,
                 intent=intent_text,
-                extra={"grade": enemy_grade, "enemy_type": enemy_type_str, "weak_point_id": enemy_wp_id},
+                extra={
+                    "grade": enemy_grade,
+                    "enemy_type": enemy_type_str,
+                    "weak_point_id": enemy_wp_id,
+                    "raw_hp": enemy_hp,
+                },
             )
         ],
         available_actions=actions,
@@ -542,6 +574,39 @@ def parse_r10_card_select_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_r10_battle_result_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/result.r10` emitted by SceneBattleResult."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    parts = lines[0].split("\t")
+    if parts[0] != "RESULT" or len(parts) < 10:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    enemy_hp = _i(parts[5])
+    enemy_max_hp = max(1, _i(parts[6], 1))
+    overkill_dmg = max(0, -enemy_hp)
+    overkill_pct = int(round(overkill_dmg * 100.0 / enemy_max_hp))
+    return {
+        "seq": _i(parts[1]),
+        "enemy_name": _strip_r10_tags(parts[2]) or "敌方单位",
+        "is_boss": _i(parts[3]) != 0,
+        "enemy_grade": _i(parts[4]),
+        "overkill_dmg": overkill_dmg,
+        "enemy_max_hp": enemy_max_hp,
+        "overkill_pct": overkill_pct,
+        "treasure_pct": _i(parts[7]),
+        "got_treasure": _i(parts[8]) != 0,
+        "total_exp": _i(parts[9]),
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -564,9 +629,30 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_command_path = self.bridge_dir / "command.r10"
         self.r10_card_state_path = self.bridge_dir / "card_select.r10"
         self.r10_card_command_path = self.bridge_dir / "card_command.r10"
+        self.r10_result_path = self.bridge_dir / "result.r10"
         self.r10_auto_result_flag = self.bridge_dir / "auto_result.flag"
+        self._last_result_seq: Optional[int] = None
         self._active_mode: str = "json"
         self._in_battle_animation: bool = False
+
+    def read_battle_result(self) -> Optional[Dict[str, Any]]:
+        """Read latest post-battle result feedback (overkill %, treasure %, got_treasure) once per battle."""
+        if not self._attached or not self.r10_result_path.exists():
+            return None
+        try:
+            raw = self.r10_result_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_battle_result_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed:
+            return None
+        seq = int(parsed.get("seq", 0))
+        if seq == self._last_result_seq:
+            return None
+        self._last_result_seq = seq
+        return parsed
 
     def detach(self) -> None:
         self.set_auto_advance_result(False)
@@ -708,5 +794,6 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
             "4. 连击（Combo）顺序：每次攻击命中后 Combo +1（每层 +10% 伤害）。同回合内应先释放 0 费或低费低倍率铺垫技/异常技叠高 Combo，再释放高倍率、克制弱点或种族特攻的主力输出技。\n"
             "5. 物理 vs 魔法抗性：关注敌方面板的物防%/魔防%，敌方高物防时优先用魔法技，高魔防时优先用物理技。\n"
             "6. 短战 vs 长战取舍：1-2 回合能速杀的低威胁杂兵优先直伤爆发，不必浪费 AP 挂燃烧/毒等慢速 DOT；3 回合以上的精英/魔人/Boss 战则应重视破防、减攻、异常状态（毒/燃/休克/封印）与护盾支援。\n"
-            "7. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能、种族与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。"
+            "7. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能、种族与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。\n"
+            "8. 超杀（Overkill）与宝箱掉落率：非 Boss 战中，超出敌方剩余 HP 的溢出伤害（超杀）能显著提高战后宝箱掉落概率！当敌方本回合可被斩杀时，若有未用的 0 费技或富余 AP，优先先叠连击再用最高倍率/弱点克制技收尾打出更高超杀；但切忌为了贪超杀拖到下回合而白挨打。"
         )

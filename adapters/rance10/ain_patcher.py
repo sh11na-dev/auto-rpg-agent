@@ -77,8 +77,13 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnResultFrame"
-LEGACY_PATCH_MARKER_FUNCS = ("AutoRPG_DumpState", "AutoRPG_DumpCardSelect", "AutoRPG_FloatToStr")
+PATCH_MARKER_FUNC = "AutoRPG_DumpResult"
+LEGACY_PATCH_MARKER_FUNCS = (
+    "AutoRPG_DumpState",
+    "AutoRPG_DumpCardSelect",
+    "AutoRPG_FloatToStr",
+    "AutoRPG_OnResultFrame",
+)
 
 
 @dataclass
@@ -296,6 +301,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_PARTY_CARD = s_idx("PARTY_CARD\t")
     S_CARD_IDLE = s_idx("CARD_IDLE\t")
     S_AUTO_RES_FLAG = s_idx("auto_result.flag")
+    S_RES_TMP = s_idx("result.tmp")
+    S_RES_FILE = s_idx("result.r10")
+    S_RESULT = s_idx("RESULT\t")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -310,6 +318,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_CARD_TICK = orig_glob_count + 8
     G_RESULT = orig_glob_count + 9
     G_RES_TICK = orig_glob_count + 10
+    G_RES_SEQ = orig_glob_count + 11
+    G_RES_DUMPED = orig_glob_count + 12
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
     ST_SCENE_RESULT = sym.st("SceneBattleResult")
@@ -353,6 +363,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_card_tick", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_result", AinType(AIN_REF_STRUCT, ST_SCENE_RESULT, 0), -1, enc),
             _pack_global_var("g_autorpg_res_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_res_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_res_dumped", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -363,6 +375,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_CP_BONUS = sym.glob("g_clearPointBonus")
     G_ENEMY = sym.glob("g_enemy")
     G_BATTLE_CTX = sym.glob("g_battleContext")
+    G_BATTLE_RESULT = sym.glob("g_battleResult")
 
     HLL_SYS_GAMEFOLDER = sym.hll("SystemService", "GetGameFolderPath", 0)
     HLL_FO_EXIST = sym.hll("FileOperation", "ExistFile", 1)
@@ -452,6 +465,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SBR_CTOR = sym.fn("SceneBattleResult@0", nr_args=1)
     FN_SBR_INIT2 = sym.fn("SceneBattleResult@2", nr_args=0)
     FN_SBR_ONCLICK = sym.fn("SceneBattleResult@OnClick", nr_args=0)
+    FN_BR_TREASURE = sym.fn("BattleResult@GetTotalPerTreasure", nr_args=0)
+    FN_BR_EXP = sym.fn("BattleResult@GetTotalExp", nr_args=0)
+    FN_PCP_TREASURE_MISS = sym.fn("PlayerCommonParam@TreasureNotGetCount::get", nr_args=0)
     FN_GCVC_FADEIN = sym.fn("GetCardViewCollection@FadeIn", nr_args=0)
     FN_GCVC_ONCLICK = sym.fn("GetCardViewCollection@OnClick", nr_args=1)
     FN_GCV_SET_SEL = sym.fn("GetCardView@SetSelectable", nr_args=0)
@@ -520,6 +536,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_CS_CRIT = sym.member("CommonStatus", "m_PerCritical")
     M_CS_MULTI = sym.member("CommonStatus", "m_PerMultiAttack")
     M_CS_AUTOHEAL = sym.member("CommonStatus", "m_PerAutoHeal")
+    M_CS_TREASURE = sym.member("CommonStatus", "m_PerFindTreasure")
     M_CS_ADDHIT = sym.member("CommonStatus", "m_AddPerHit")
     M_EA_WEAK = sym.member("EnemyAction", "WeakPoint")
     M_EA_SHOW_WEAK = sym.member("EnemyAction", "IsShowWeakPoint")
@@ -530,6 +547,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SGC_VIEW = sym.member("SceneGetCard", "m_view")
     M_SBR_STACK = sym.member("SceneBattleResult", "m_sceneStack")
     M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
+    M_SBR_IS_TREASURE = sym.member("SceneBattleResult", "m_isGetTreasure")
     M_SGC_BOXTYPE = sym.member("SceneGetCard", "m_cardBoxType")
     M_SGC_STACK = sym.member("SceneGetCard", "m_sceneStack")
     M_SGC_COUNT = sym.member("SceneGetCard", "m_count")
@@ -557,7 +575,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_CARD_READY = orig_fn_count + 12
     FN_ON_CARD_BUSY = orig_fn_count + 13
     FN_ON_CARD_FRAME = orig_fn_count + 14
-    FN_ON_RES_FRAME = orig_fn_count + 15
+    FN_DUMP_RESULT = orig_fn_count + 15
+    FN_ON_RES_FRAME = orig_fn_count + 16
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -958,9 +977,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     for mem in (
         M_CS_ATK, M_CS_PATK, M_CS_MATK, M_CS_PDEF, M_CS_MDEF,
         M_CS_AVOID, M_CS_DECBAD, M_CS_CRIT, M_CS_MULTI, M_CS_AUTOHEAL, M_CS_ADDHIT,
+        M_CS_TREASURE,
     ):
         tf_write_s(S_TAB)
         tf_write_int(lambda m=mem: emit_member_on_l(L_CS, m))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_COMMON_PARAM, FN_PCP_TREASURE_MISS))
     tf_write_s(S_NL)
     clear_ref_l(L_CS)
     clear_ref_l(L_BP)
@@ -2175,11 +2197,79 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     )
 
     # =========================================================================
-    # FN 15: AutoRPG_OnResultFrame() -> void
-    #   When opt-in `.autorpg_bridge/auto_result.flag` is present (controlled by
-    #   Python when auto-pick-card is enabled & unpaused), advances SceneBattleResult
-    #   at m_state == 1 (EXP summary) and m_state == 3 (treasure chest -> SceneGetCard).
-    #   Never clicks when a rank-up / story dialog is active (IsActive == 0).
+    # FN 15: AutoRPG_DumpResult() -> void
+    #   Writes post-battle ground-truth feedback (overkill HP, treasure %,
+    #   actual treasure drop flag, EXP) into `.autorpg_bridge/result.r10`.
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_DUMP_RESULT)
+    addr_dump_result = cb.pc
+    load_g(G_RESULT)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "rdump_exit")
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_RES_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "rdump_exit")
+
+    # RESULT\t<seq>\t<enemy_name>\t<is_boss>\t<grade>\t<enemy_hp>\t<enemy_hpmax>\t<treasure_pct>\t<got_treasure>\t<exp>\nEND\n
+    tf_write_s(S_RESULT)
+    tf_write_int(lambda: load_g(G_RES_SEQ))
+    tf_write_s(S_TAB)
+    load_g(G_ENEMY)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "rdump_no_enemy")
+    tf_write_clean(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_IS_BOSS))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_GRADE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_ENEMY, FN_ENEMY_HPMAX))
+    cb.emit_jump(OP_JUMP, "rdump_after_enemy")
+    cb.label("rdump_no_enemy")
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 1))
+    cb.label("rdump_after_enemy")
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_BATTLE_RESULT, FN_BR_TREASURE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: (load_g(G_RESULT), cb.emit(OP_PUSH, M_SBR_IS_TREASURE), cb.emit(OP_REF)))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_BATTLE_RESULT, FN_BR_EXP))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_RES_FILE)
+    push_dir_plus(S_RES_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("rdump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_RESULT)
+    func_entries.append(
+        _pack_func_entry(addr_dump_result, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 16: AutoRPG_OnResultFrame() -> void
+    #   1) Emits post-battle feedback (`result.r10`) once CalcResult completes (m_state >= 1).
+    #   2) When opt-in `.autorpg_bridge/auto_result.flag` is present (controlled by
+    #      Python when auto-pick-card is enabled & unpaused), advances SceneBattleResult
+    #      at m_state == 1 (EXP summary) and m_state == 3 (treasure chest -> SceneGetCard).
+    #      Never clicks when a rank-up / story dialog is active (IsActive == 0).
     # =========================================================================
     res_locals = [
         _VarSpec("r_st", AinType(AIN_INT, -1, 0)),  # 0
@@ -2199,6 +2289,28 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFNZ, "rfr_clear")
 
+    # Read current m_state
+    set_l_int(
+        0,
+        lambda: (
+            load_g(G_RESULT),
+            cb.emit(OP_PUSH, M_SBR_STATE),
+            cb.emit(OP_REF),
+        ),
+    )
+
+    # Dump result.r10 once when m_state >= 1 (CalcResult has already run!)
+    load_g(G_RES_DUMPED)
+    cb.emit_jump(OP_IFNZ, "rfr_after_dump")
+    load_l(0)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFZ, "rfr_after_dump")
+    set_g_int(G_RES_DUMPED, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_RES_SEQ, lambda: (load_g(G_RES_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_DUMP_RESULT)
+    cb.label("rfr_after_dump")
+
     # Yield while any child popup / rank-up / menu is on top of SceneStack
     load_g(G_RESULT)
     cb.emit(OP_PUSH, M_SBR_STACK)
@@ -2208,14 +2320,6 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit_jump(OP_IFZ, "rfr_reset_tick")
 
     # Only advance at clickable wait states: m_state == 1 (EXP) or m_state == 3 (Treasure)
-    set_l_int(
-        0,
-        lambda: (
-            load_g(G_RESULT),
-            cb.emit(OP_PUSH, M_SBR_STATE),
-            cb.emit(OP_REF),
-        ),
-    )
     load_l(0)
     cb.emit(OP_PUSH, 1)
     cb.emit(OP_EQUALE)
@@ -2247,13 +2351,14 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     cb.label("rfr_clear")
     clear_ref_g(G_RESULT)
+    set_g_int(G_RES_DUMPED, lambda: cb.emit(OP_PUSH, 0))
     cb.label("rfr_reset_tick")
     set_g_int(G_RES_TICK, lambda: cb.emit(OP_PUSH, 0))
     cb.label("rfr_ret")
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_RES_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_res_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, res_locals, enc)
+        _pack_func_entry(addr_res_frame, "AutoRPG_OnResultFrame", AinType(AIN_VOID, -1, 0), 0, res_locals, enc)
     )
 
     # =========================================================================
@@ -2404,6 +2509,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLMETHOD, 0)
     store_borrowed_ref_g(G_RESULT, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
     set_g_int(G_RES_TICK, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_RES_DUMPED, lambda: cb.emit(OP_PUSH, 0))
     cb.emit(OP_JUMP, sbr0_addr + 14)
 
     # Finalize appended code & apply all 8 exact 6-byte JUMP patches
@@ -2433,7 +2539,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 11)
+        + struct.pack("<i", old_glob_cnt + 13)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -2470,13 +2576,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 11:
+    if len(verified.globals) != old_glob_cnt + 13:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 11,
+        "added_globals": 13,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
         "hooks": {

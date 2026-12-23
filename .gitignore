@@ -12,6 +12,7 @@ config.local.yaml
 .cache/
 .autorpg_bridge/
 bridge_io/
+memory/
 *.ain
 *.afa
 *.autorpg.bak

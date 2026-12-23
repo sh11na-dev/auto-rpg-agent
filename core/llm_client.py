@@ -253,6 +253,51 @@ class OpenAICompatibleLLMClient:
         usage = _extract_usage(response, prompt_fallback, text)
         return text, usage
 
+    def review_battle_with_lesson(
+        self,
+        battle_summary: str,
+        model: str,
+        game_rules: str = "",
+        existing_memory: str = "",
+    ) -> Tuple[str, str, str, TokenUsage]:
+        """Single-call post-battle review + optional concise Reflexion lesson extraction."""
+        from typing import Literal as _Literal
+        from pydantic import BaseModel as _BaseModel
+
+        class _ReviewAndLesson(_BaseModel):
+            review_text: str
+            lesson_scope: _Literal["none", "global", "enemy"] = "none"
+            lesson_text: str = ""
+
+        system_text = (
+            "你是一名简练犀利且严格尊重游戏规则的 RPG 战后复盘教练，同时负责维护跨场『实战经验本』。\n"
+            "请根据刚结束的战斗记录与实测结算（含超杀率、宝箱率、是否掉箱等反馈），严格输出 JSON：\n"
+            "{\n"
+            '  "review_text": "<中文复盘，含评分S/A/B/C、亮点、可优化点、下场建议，200字以内>",\n'
+            '  "lesson_scope": "none" | "global" | "enemy",\n'
+            '  "lesson_text": "<若本场发现值得长期记住的新规律/Boss对策/超杀与AP教训，浓缩成1句<=55字的实战经验；若无新价值或经验本已有同类内容，则 lesson_scope 填 none 且此处留空>"\n'
+            "}\n"
+            "严格约束：\n"
+            "1. 必须以战报中每一步列出的『当时仍可用动作』和『实测结算』为事实依据；若某步已标注无可用攻击技，严禁臆造“应该继续进攻”。\n"
+            "2. 不要把偶然暴击或废话写入经验本；只有可复用规律（如超杀提高宝箱率、Boss特定回合机制、连击/属性克制教训）才提炼为 lesson_text。"
+        )
+        if game_rules.strip():
+            system_text += f"\n\n游戏背景规则：{game_rules.strip()}"
+        if existing_memory.strip():
+            system_text += f"\n\n当前经验本已有记录（避免重复写入）：\n{existing_memory.strip()}"
+
+        messages = [
+            {"role": "system", "content": system_text},
+            {"role": "user", "content": battle_summary},
+        ]
+        parsed, usage = self._invoke_structured(model=model, messages=messages, schema_cls=_ReviewAndLesson)
+        return (
+            parsed.review_text.strip(),
+            parsed.lesson_scope,
+            parsed.lesson_text.strip(),
+            usage,
+        )
+
     def advise_card_pick(
         self,
         card_context: str,

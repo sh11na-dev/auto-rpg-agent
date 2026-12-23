@@ -11,6 +11,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from adapters.base import BaseAdapter
 from core.config import EngineConfig, KnowledgeConfig
 from core.knowledge import KnowledgeProvider
+from core.memory import TacticalMemory
 from core.protocol import ActionCommand, BattleState, diff_battle_states
 from core.router import DecisionRouter, LLMDecisionClient, RouteDecision, RouteKind
 from core.usage import TokenUsage, UsageTracker
@@ -47,6 +48,8 @@ class BattleReview:
     model: Optional[str] = None
     usage: Optional[TokenUsage] = None
     cost_usd: float = 0.0
+    learned_lesson: Optional[str] = None
+    battle_result: Optional[Dict[str, Any]] = None
 
 
 class BattleEngine:
@@ -61,6 +64,7 @@ class BattleEngine:
         knowledge_provider: Optional[KnowledgeProvider] = None,
         knowledge_config: Optional[KnowledgeConfig] = None,
         usage_tracker: Optional[UsageTracker] = None,
+        tactical_memory: Optional[TacticalMemory] = None,
         on_step: Optional[Callable[[BattleState, StepResult], None]] = None,
         on_review: Optional[Callable[[BattleReview], None]] = None,
         on_card_advice: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -75,6 +79,7 @@ class BattleEngine:
             else adapter.get_knowledge_provider(knowledge_config)
         )
         self.usage_tracker = usage_tracker or UsageTracker()
+        self.tactical_memory = tactical_memory
         self.on_step = on_step
         self.on_review = on_review
         self.on_card_advice = on_card_advice
@@ -564,7 +569,11 @@ class BattleEngine:
         merged_extra = f"{prefix}\n{state.extra_context}".strip() if state.extra_context else prefix
         return state.model_copy(update={"extra_context": merged_extra}), one_turn
 
-    def _format_battle_transcript(self, outcome: str) -> Tuple[str, int, int, str]:
+    def _format_battle_transcript(
+        self,
+        outcome: str,
+        battle_result: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, int, int, str]:
         with self._lock:
             battle_id = self._current_battle_id or "unknown_battle"
             steps = list(self._battle_steps)
@@ -583,6 +592,12 @@ class BattleEngine:
         lines = [
             f"战斗编号: {battle_id} | 难度: {tier_tag} | 战果: {outcome} | 总回合: {max_turn} | 总动作步数: {len(steps)} | 期间最大掉血: {hp_loss_pct:.1f}%",
         ]
+        if battle_result:
+            got_box = "是" if battle_result.get("got_treasure") else "否"
+            lines.append(
+                f"实测结算反馈 - 超杀溢伤: {battle_result.get('overkill_dmg', 0)} ({battle_result.get('overkill_pct', 0)}%) | "
+                f"最终宝箱掉落率: {battle_result.get('treasure_pct', 0)}% | 实际掉箱: {got_box} | 经验: +{battle_result.get('total_exp', 0)}"
+            )
         if last_state is not None:
             allies_str = ", ".join(f"{a.name}({a.hp}/{a.max_hp})" for a in last_state.allies)
             enemies_str = ", ".join(f"{e.name}({e.hp}/{e.max_hp})" for e in last_state.enemies)
@@ -597,7 +612,11 @@ class BattleEngine:
             )
         return "\n".join(lines), max_turn, len(steps), battle_id
 
-    def _should_generate_review(self, outcome: str) -> bool:
+    def _should_generate_review(
+        self,
+        outcome: str,
+        battle_result: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """Check whether the finished battle meets the configured notability threshold."""
         if not self.config.review_only_notable_battles:
             return True
@@ -616,6 +635,9 @@ class BattleEngine:
             return True
         if str(outcome).lower() in ("defeat", "lose", "lost", "halted"):
             return True
+        if battle_result and (not battle_result.get("is_boss")) and (not battle_result.get("got_treasure")):
+            if int(battle_result.get("treasure_pct", 100)) < 85:
+                return True
         max_turn = max((s["turn"] for s in steps), default=0)
         if max_turn >= self.config.review_min_turns:
             return True
@@ -626,9 +648,30 @@ class BattleEngine:
                 return True
         return False
 
-    def generate_battle_review(self, outcome: str = "finished", force: bool = False) -> Optional[BattleReview]:
-        """Generate a post-battle tactical review (LLM when configured, else offline structured summary)."""
-        if not force and not self._should_generate_review(outcome):
+    def generate_battle_review(
+        self,
+        outcome: str = "finished",
+        force: bool = False,
+        battle_result: Optional[Dict[str, Any]] = None,
+    ) -> Optional[BattleReview]:
+        """Generate a post-battle tactical review & optional Reflexion lesson update."""
+        primary_enemy = ""
+        with self._lock:
+            if self._last_enriched_state and self._last_enriched_state.enemies:
+                primary_enemy = self._last_enriched_state.enemies[0].name
+        if battle_result and battle_result.get("enemy_name"):
+            primary_enemy = str(battle_result["enemy_name"])
+
+        if self.tactical_memory is not None and primary_enemy:
+            self.tactical_memory.record_battle_outcome(
+                enemy_name=primary_enemy,
+                outcome=outcome,
+                overkill_pct=battle_result.get("overkill_pct") if battle_result else None,
+                treasure_pct=battle_result.get("treasure_pct") if battle_result else None,
+                got_treasure=battle_result.get("got_treasure") if battle_result else None,
+            )
+
+        if not force and not self._should_generate_review(outcome, battle_result=battle_result):
             with self._lock:
                 self._battle_steps.clear()
                 self._battle_start_ally_hp = None
@@ -638,27 +681,53 @@ class BattleEngine:
                 self._battle_had_fallback = False
             return None
 
-        transcript, max_turn, total_steps, battle_id = self._format_battle_transcript(outcome)
+        transcript, max_turn, total_steps, battle_id = self._format_battle_transcript(
+            outcome, battle_result=battle_result
+        )
         if total_steps == 0:
             return None
 
         review_text = ""
+        learned_lesson: Optional[str] = None
         model_used: Optional[str] = None
         usage: Optional[TokenUsage] = None
         cost_usd = 0.0
 
+        review_lesson_fn = getattr(self.llm_client, "review_battle_with_lesson", None)
         review_fn = getattr(self.llm_client, "review_battle", None)
         is_configured_fn = getattr(self.llm_client, "is_configured", None)
-        llm_ready = callable(review_fn) and (not callable(is_configured_fn) or is_configured_fn())
+        llm_ready = (callable(review_lesson_fn) or callable(review_fn)) and (
+            not callable(is_configured_fn) or is_configured_fn()
+        )
 
         if llm_ready:
             model_used = self.router.fast_model or self.router.smart_model
             try:
-                review_text, usage = review_fn(
-                    battle_summary=transcript,
-                    model=model_used,
-                    game_rules=self.adapter.get_game_rules(),
-                )
+                if self.tactical_memory is not None and callable(review_lesson_fn):
+                    existing_mem = self.tactical_memory.format_for_prompt(
+                        [primary_enemy] if primary_enemy else []
+                    )
+                    review_text, l_scope, l_text, usage = review_lesson_fn(
+                        battle_summary=transcript,
+                        model=model_used,
+                        game_rules=self.adapter.get_game_rules(),
+                        existing_memory=existing_mem,
+                    )
+                    if l_scope in ("global", "enemy") and l_text:
+                        added = self.tactical_memory.add_lesson(
+                            scope=l_scope,
+                            text=l_text,
+                            enemy_name=primary_enemy,
+                        )
+                        if added:
+                            scope_lbl = "全局" if l_scope == "global" else f"敌方:{primary_enemy}"
+                            learned_lesson = f"[{scope_lbl}] {l_text}"
+                elif callable(review_fn):
+                    review_text, usage = review_fn(
+                        battle_summary=transcript,
+                        model=model_used,
+                        game_rules=self.adapter.get_game_rules(),
+                    )
                 if usage is not None:
                     cost_usd = self.usage_tracker.record(model_used, usage)
             except Exception as err:
@@ -678,6 +747,8 @@ class BattleEngine:
             model=model_used,
             usage=usage,
             cost_usd=cost_usd,
+            learned_lesson=learned_lesson,
+            battle_result=battle_result,
         )
         with self._lock:
             self.last_review = review
@@ -710,6 +781,8 @@ class BattleEngine:
                     "summary_text": self.last_review.summary_text,
                     "model": self.last_review.model,
                     "cost_usd": round(self.last_review.cost_usd, 6),
+                    "learned_lesson": self.last_review.learned_lesson,
+                    "battle_result": self.last_review.battle_result,
                 }
                 if self.last_review is not None
                 else None
@@ -728,6 +801,7 @@ class BattleEngine:
                 "recent_steps": list(self._recent_step_feed),
                 "last_review": review_dict,
                 "last_card_advice": dict(self.last_card_advice) if self.last_card_advice is not None else None,
+                "memory_summary": self.tactical_memory.summary_dict() if self.tactical_memory is not None else None,
                 "usage_summary": self.usage_tracker.format_summary(),
             }
 
@@ -751,6 +825,15 @@ class BattleEngine:
         enriched_state = self._merge_events(raw_state)
         if self.knowledge_provider is not None:
             enriched_state = self.knowledge_provider.enrich_state(enriched_state)
+
+        if self.tactical_memory is not None:
+            mem_block = self.tactical_memory.format_for_prompt(
+                [e.name for e in enriched_state.enemies]
+            )
+            if mem_block:
+                base_ctx = enriched_state.extra_context.strip()
+                merged_ctx = f"{base_ctx}\n{mem_block}" if base_ctx else mem_block
+                enriched_state = enriched_state.model_copy(update={"extra_context": merged_ctx})
 
         enriched_state, consumed_one_turn = self._inject_directives(enriched_state)
         if consumed_one_turn:
@@ -897,6 +980,8 @@ class BattleEngine:
         self._stop_requested = False
         self.halt_reason = None
         active_battle_had_steps = False
+        pending_result_since: Optional[float] = None
+        read_res_fn = getattr(self.adapter, "read_battle_result", None)
         self._sync_adapter_auto_result()
 
         try:
@@ -916,11 +1001,33 @@ class BattleEngine:
                         self._prev_state = None
                         self._last_fingerprint = None
                         self._stall_count = 0
-                    if active_battle_had_steps and not animating and self.config.enable_post_battle_review:
+                    if active_battle_had_steps and not animating:
+                        battle_res = read_res_fn() if callable(read_res_fn) else None
+                        # Give live adapters a brief grace window (~1.5s) for SceneBattleResult to dump result.r10
+                        if (
+                            battle_res is None
+                            and callable(read_res_fn)
+                            and wait_when_idle
+                        ):
+                            now_t = time.monotonic()
+                            if pending_result_since is None:
+                                pending_result_since = now_t
+                            if (now_t - pending_result_since) < 1.5:
+                                self.poll_card_selection()
+                                sleep_fn(self.config.poll_interval_seconds)
+                                continue
+                        pending_result_since = None
                         outcome = str(getattr(self.adapter, "outcome", "finished") or "finished")
-                        self.generate_battle_review(outcome=outcome)
-                        active_battle_had_steps = False
-                    elif not animating:
+                        if self.config.enable_post_battle_review:
+                            self.generate_battle_review(outcome=outcome, battle_result=battle_res)
+                        elif self.tactical_memory is not None and battle_res:
+                            self.tactical_memory.record_battle_outcome(
+                                enemy_name=str(battle_res.get("enemy_name", "")),
+                                outcome=outcome,
+                                overkill_pct=battle_res.get("overkill_pct"),
+                                treasure_pct=battle_res.get("treasure_pct"),
+                                got_treasure=battle_res.get("got_treasure"),
+                            )
                         active_battle_had_steps = False
                     if wait_when_idle:
                         self.poll_card_selection()
@@ -928,6 +1035,8 @@ class BattleEngine:
                         break
                     sleep_fn(self.config.poll_interval_seconds)
                     continue
+
+                pending_result_since = None
 
                 allow_step = True
                 with self._lock:

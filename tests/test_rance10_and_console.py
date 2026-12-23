@@ -308,23 +308,23 @@ def test_commentary_prompt_injection_and_overlay_formatting():
     state = adapter.read_state()
 
     client_on = OpenAICompatibleLLMClient(
-        LLMConfig(enable_commentary=True, commentary_prompt="吃瘪时自然吐槽受苦。")
+        LLMConfig(enable_commentary=True, commentary_prompt="用简短自然的中文口语同步说明本步判断。")
     )
     msgs_on = client_on.build_messages(state)
-    assert "吃瘪时自然吐槽受苦。" in msgs_on[0]["content"]
+    assert "用简短自然的中文口语同步说明本步判断。" in msgs_on[0]["content"]
 
     client_off = OpenAICompatibleLLMClient(
-        LLMConfig(enable_commentary=False, commentary_prompt="吃瘪时自然吐槽受苦。")
+        LLMConfig(enable_commentary=False, commentary_prompt="用简短自然的中文口语同步说明本步判断。")
     )
     msgs_off = client_off.build_messages(state)
-    assert "吃瘪时自然吐槽受苦。" not in msgs_off[0]["content"]
+    assert "用简短自然的中文口语同步说明本步判断。" not in msgs_off[0]["content"]
 
     header, body = format_overlay_feed_item(
         {
             "turn": 4,
             "action_name": "兰斯·鬼畜攻击",
             "target_id": "enemy_0",
-            "reasoning": "这破盾怎么还剩一层啊！先砸下去再说！",
+            "reasoning": "护盾还剩一层，先用破盾技能打掉再衔接输出。",
             "from_plan_queue": False,
         }
     )

@@ -22,8 +22,7 @@ class LLMConfig(BaseModel):
     compact_prompt: bool = True
     enable_commentary: bool = True
     commentary_prompt: str = (
-        "在 reasoning 中用简短自然的中文口语说明本步战术，并顺带流露一点真实的临场情绪"
-        "（逆风、吃瘪、被护盾/抗性恶心到或丝血翻盘时可以自然吐槽受苦，控制在 1-2 句内）。"
+        "在 reasoning 中用简短自然的中文口语同步说明本步判断与当下局势感受（控制在 1-2 句内）。"
     )
 
     def resolve_api_key(self) -> str:

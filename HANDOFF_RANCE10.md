@@ -14,6 +14,45 @@
 
 ---
 
+## 1.5 Git 接入与双端同步规范（本机 Agent ↔ 云端 Agent）
+
+> **重要**：用户目前在 `D:\myProject\auto-rpg-agent-main` 是通过网页 **Download ZIP** 解压的，**目录里还没有 `.git`**；且本机终端直连 `github.com:443` 会超时（需要走系统代理或 SSH）。请**第一步**先把 Git 仓库打通，否则无法和云端同步！
+
+### A. 打通 Git 与代理（二选一）
+1. **自动读取 Windows 系统代理并配给 Git**（PowerShell）：
+   ```powershell
+   $proxy = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyServer
+   if ($proxy) {
+     if ($proxy -notmatch '^https?://') { $proxy = "http://$proxy" }
+     git config --global http.proxy $proxy
+     git config --global https.proxy $proxy
+   }
+   ```
+   （如用户本机已配 GitHub SSH Key，也可改用 `git@github.com:sh11na-dev/auto-rpg-agent.git`。）
+2. **把现有目录原地转为正规 Git 仓库**（或重新 `git clone` 到干净目录）：
+   ```powershell
+   cd D:\myProject\auto-rpg-agent-main
+   git init
+   git remote add origin https://github.com/sh11na-dev/auto-rpg-agent.git
+   git fetch origin
+   git checkout -B main origin/main
+   ```
+   验证 `git status` 和 `git log -n 3` 正常看到云端最新提交后，再开始写代码。
+
+### B. 双端同步与提交约定
+- **每次开工前**：先 `git pull --rebase origin main`，确保拿到云端最新代码；
+- **推荐工作分支**：切到 `git checkout -b feat/rance10-live-hook`（或测试稳定后直接合回 `main`）；
+- **每次完成阶段性改动 / 需要云端协助审查或接力时**：
+  1. 跑 `python -m pytest -v` 确认回归通过；
+  2. 执行 `git add ... && git commit -m "..." && git push -u origin <当前分支>`；
+  3. 把 **分支名 + commit SHA** 告诉用户，云端 Agent 只要 `git fetch && git pull` 就能无缝同步继续协助。
+- **严禁提交（安全 & 版权红线）**：
+  - 严禁提交含真实 API Key 的 `config.yaml`、`.env`；
+  - 严禁提交《兰斯 10》游戏本体/版权文件（`Rance10.ain`、`*.bak`、`*.afa`、`*.ex`、存档文件）；
+  - 严禁提交 `.autorpg_bridge/`、`bridge_io/` 运行时临时目录。
+
+---
+
 ## 2. 已对齐的产品边界与用户偏好（请严格遵守）
 
 1. **核心边界**：

@@ -7,6 +7,12 @@ venv/
 dist/
 build/
 .env
+config.yaml
 config.local.yaml
 .cache/
+.autorpg_bridge/
+bridge_io/
+*.ain
+*.afa
+*.autorpg.bak
 *.log

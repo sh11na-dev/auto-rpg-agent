@@ -17,6 +17,7 @@ from core.protocol import ActionCommand, AvailableAction, BattleState, Entity
 
 _COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
 _SKILL_ID_RE = re.compile(r"^p(\d+)_s(\d+)$")
+_SWAP_ID_RE = re.compile(r"^swap_p(\d+)_(.+)$")
 
 _ELEMENT_NAMES = {
     0: "无",
@@ -94,6 +95,8 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     enemy_grade = _i(first[8]) if len(first) > 8 else 0
     party_rank = _i(first[9]) if len(first) > 9 else 0
     item_star = _i(first[10]) if len(first) > 10 else 0
+    can_party_change = (_i(first[11]) != 0) if len(first) > 11 else False
+    party_change_cd = _i(first[12]) if len(first) > 12 else 0
 
     ally_hp, ally_max_hp = 1, 1
     ally_patk, ally_matk = 0, 0
@@ -115,6 +118,9 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
     passive_skills: List[str] = []
     actions: List[AvailableAction] = []
     recent_events: List[str] = []
+    slot_info: Dict[int, Dict[str, Any]] = {}
+    bench_by_id: Dict[str, Dict[str, Any]] = {}
+    bench_order: List[str] = []
 
     for ln in lines[1:-1]:
         parts = ln.split("\t")
@@ -242,6 +248,14 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
             wp_match = (enemy_wp_id > 0) and (enemy_wp_id in uniq_elems)
 
             if sk_kind == 1:
+                si = slot_info.setdefault(
+                    p_idx,
+                    {"name": card_name, "atk": card_atk, "has_usable": False, "wp_match": False},
+                )
+                if usable:
+                    si["has_usable"] = True
+                if wp_match:
+                    si["wp_match"] = True
                 if is_attack_flag is True:
                     cat = "magic" if action_proc == 4 else "attack"
                 elif heal_pct > 0:
@@ -338,10 +352,77 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
                 passive_skills.append(
                     f"{card_name}·{sk_name}[{kind_label}]" + (f":{sk_desc[:40]}" if sk_desc else "")
                 )
+        elif tag == "BENCH" and len(parts) >= 8:
+            cid = _strip_r10_tags(parts[1])
+            if cid and cid not in bench_by_id:
+                bench_by_id[cid] = {
+                    "card_id": cid,
+                    "name": _strip_r10_tags(parts[2]) or cid,
+                    "org_id": _i(parts[3]),
+                    "elem_id": _i(parts[4]),
+                    "element": _ELEMENT_NAMES.get(_i(parts[4]), "无"),
+                    "star": _i(parts[5]),
+                    "atk": _i(parts[6]),
+                    "hp": _i(parts[7]),
+                    "has_heal": False,
+                    "skills": [],
+                }
+                bench_order.append(cid)
+        elif tag == "BSK" and len(parts) >= 8:
+            cid = _strip_r10_tags(parts[1])
+            bc = bench_by_id.get(cid)
+            if bc is not None and len(bc["skills"]) < 3:
+                sk_n = _strip_r10_tags(parts[2])
+                heal_p = _i(parts[6])
+                if heal_p > 0:
+                    bc["has_heal"] = True
+                if sk_n:
+                    bc["skills"].append(f"{sk_n}({_i(parts[3])}AP)")
         elif tag == "LOG" and len(parts) >= 2:
             line_txt = _strip_r10_tags(parts[1])
             if line_txt:
                 recent_events.append(line_txt)
+
+    # Expose top strategic Mid-Battle Leader Swaps (0 AP) when `更换领队` is ready
+    if can_party_change and bench_order and slot_info:
+        # Prefer swapping out a slot whose active skills were already spent (or non-weakness lowest ATK)
+        best_out_slot = min(
+            slot_info.keys(),
+            key=lambda idx: (
+                1 if slot_info[idx]["has_usable"] else 0,
+                1 if slot_info[idx]["wp_match"] else 0,
+                slot_info[idx]["atk"],
+            ),
+        )
+        bench_list = [bench_by_id[cid] for cid in bench_order]
+        bench_list.sort(
+            key=lambda b: (
+                1 if (enemy_wp_id > 0 and b["elem_id"] == enemy_wp_id) else 0,
+                1 if b["has_heal"] else 0,
+                b["star"],
+                b["atk"],
+            ),
+            reverse=True,
+        )
+        for b in bench_list[:5]:
+            wp_tag = " | ★克制敌方弱点" if (enemy_wp_id > 0 and b["elem_id"] == enemy_wp_id) else ""
+            heal_tag = " | ★带治疗" if b["has_heal"] else ""
+            sk_brief = ", ".join(b["skills"]) if b["skills"] else "无详情"
+            actions.append(
+                AvailableAction(
+                    action_id=f"swap_p{best_out_slot}_{b['card_id']}",
+                    name=f"战中换人(槽{best_out_slot + 1}→{b['name']})",
+                    category="swap",
+                    cost={"AP": 0},
+                    usable=True,
+                    description=(
+                        f"0AP更换领队(替换{slot_info[best_out_slot]['name']}) | 属性={b['element']} ATK={b['atk']} HP={b['hp']}"
+                        f"{wp_tag}{heal_tag} | 技能: {sk_brief}"
+                    ),
+                    valid_targets=[],
+                    extra={"swap_slot": best_out_slot, "swap_card_id": b["card_id"]},
+                )
+            )
 
     # Always expose native Defence (1 AP) & End Turn
     actions.append(
@@ -400,6 +481,12 @@ def parse_r10_tsv_snapshot(text: str) -> Optional[Dict[str, Any]]:
         ctx_parts.append("周目CP加成: " + "; ".join(cp_bonuses))
     if passive_skills:
         ctx_parts.append("我方支援/被动技能: " + "; ".join(passive_skills[:14]))
+    if can_party_change:
+        ctx_parts.append(
+            "★战中更换领队已就绪（0AP，不消耗AP，换人后进入冷却）：若Boss战缺治疗/净化、需克制弱点或当前位技能已用完，可用 swap_p* 换上替补主力。"
+        )
+    elif party_change_cd > 0:
+        ctx_parts.append(f"战中更换领队冷却中（剩余 {party_change_cd} 回合）")
 
     battle_state = BattleState(
         battle_id=f"r10_{enemy_name}",
@@ -630,6 +717,8 @@ def parse_r10_map_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
     quest_name = _strip_r10_tags(first[2])
     place_name = _strip_r10_tags(first[3])
     is_party_enable = _i(first[4]) != 0
+    party_hp = _i(first[5]) if len(first) >= 6 else 0
+    party_max_hp = _i(first[6]) if len(first) >= 7 else 0
     selections: List[Dict[str, Any]] = []
     for ln in lines[1:-1]:
         parts = ln.split("\t")
@@ -638,6 +727,7 @@ def parse_r10_map_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
             story = _strip_r10_tags(parts[6])
             desc = _strip_r10_tags(parts[7])
             next_node = _strip_r10_tags(parts[5])
+            next_node_type = _strip_r10_tags(parts[8]) if len(parts) >= 9 else ""
             label = desc or story or next_node or f"路线#{_i(parts[1]) + 1}"
             selections.append(
                 {
@@ -646,6 +736,7 @@ def parse_r10_map_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
                     "selection_type": _i(parts[3]),
                     "is_selectable": is_sel,
                     "next_node": next_node,
+                    "next_node_type": next_node_type,
                     "story": story,
                     "desc": desc,
                     "label": label,
@@ -658,6 +749,8 @@ def parse_r10_map_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
         "quest_name": quest_name,
         "place_name": place_name,
         "is_party_enable": is_party_enable,
+        "party_hp": party_hp,
+        "party_max_hp": party_max_hp,
         "selections": selections,
         "selectable": selectable,
     }
@@ -993,18 +1086,23 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         if self._active_mode == "r10":
             seq_val = int(self._current_seq) if self._current_seq is not None else 0
             if cmd.action_id == "end_turn":
-                kind, p_idx, s_idx = 2, -1, -1
+                payload = f"{seq_val}\n2\n-1\n-1\n"
             elif cmd.action_id == "defence":
-                kind, p_idx, s_idx = 3, -1, -1
+                payload = f"{seq_val}\n3\n-1\n-1\n"
             else:
-                m = _SKILL_ID_RE.match(cmd.action_id)
-                if not m:
-                    return False
-                kind, p_idx, s_idx = 1, int(m.group(1)), int(m.group(2))
+                mswap = _SWAP_ID_RE.match(cmd.action_id)
+                if mswap:
+                    slot_idx = int(mswap.group(1))
+                    card_id = mswap.group(2).replace("\n", "").replace("\r", "")
+                    payload = f"{seq_val}\n4\n{slot_idx}\n{card_id}\n"
+                else:
+                    m = _SKILL_ID_RE.match(cmd.action_id)
+                    if not m:
+                        return False
+                    payload = f"{seq_val}\n1\n{int(m.group(1))}\n{int(m.group(2))}\n"
 
-            payload = f"{seq_val}\n{kind}\n{p_idx}\n{s_idx}\n"
             tmp_path = self.r10_command_path.with_suffix(".tmp")
-            tmp_path.write_text(payload, encoding="ascii")
+            tmp_path.write_bytes(payload.encode("gbk", errors="replace"))
             os.replace(tmp_path, self.r10_command_path)
             self._last_answered_key = self._current_key
             return True
@@ -1030,5 +1128,6 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
             "5. 物理 vs 魔法抗性：关注敌方面板的物防%/魔防%，敌方高物防时优先用魔法技，高魔防时优先用物理技。\n"
             "6. 短战 vs 长战取舍：1-2 回合能速杀的低威胁杂兵优先直伤爆发，不必浪费 AP 挂燃烧/毒等慢速 DOT；3 回合以上的精英/魔人/Boss 战则应重视破防、减攻、异常状态（毒/燃/休克/封印）与护盾支援。\n"
             "7. 共享 HP 与敌方意图：我方共享总 HP，治疗回复全队血量；随时查看敌方 intent 里的下回合技能、种族与弱点，敌方高伤蓄力回合优先打断/控场或开 defence 减伤。\n"
-            "8. 超杀（Overkill）与宝箱掉落率：非 Boss 战中，超出敌方剩余 HP 的溢出伤害（超杀）能显著提高战后宝箱掉落概率！当敌方本回合可被斩杀时，若有未用的 0 费技或富余 AP，优先先叠连击再用最高倍率/弱点克制技收尾打出更高超杀；但切忌为了贪超杀拖到下回合而白挨打。"
+            "8. 超杀（Overkill）与宝箱掉落率：非 Boss 战中，超出敌方剩余 HP 的溢出伤害（超杀）能显著提高战后宝箱掉落概率！当敌方本回合可被斩杀时，若有未用的 0 费技或富余 AP，优先先叠连击再用最高倍率/弱点克制技收尾打出更高超杀；但切忌为了贪超杀拖到下回合而白挨打。\n"
+            "9. 战中更换领队：当开启「更换领队」部队加成且冷却就绪时，动作列表中会出现 0AP 的 swap_p* 换人指令。面对 Boss/强敌若缺治疗净化、需要针对弱点属性或当前角色技能已打完，可灵活战中换人。"
         )

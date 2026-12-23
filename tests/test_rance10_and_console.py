@@ -716,3 +716,36 @@ def test_rance10_quest_map_auto_advance_stops_on_fork_and_party_bonus_optin(tmp_
     assert m_fork is not None and m_fork["kind"] == "fork" and m_fork["auto_advanced"] is False
     assert len(map_alerts) == 1
     assert not (bridge_dir / "map_command.r10").exists()
+
+
+def test_rance10_mid_battle_leader_swap_action_and_command(tmp_path: Path):
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    # Boss battle with can_party_change=1 (col 11) and bench healer + fire weakness card
+    tsv = "\n".join(
+        [
+            "HEADER\t20\t4\t1\t3\t8\t3\t0\t6\t15\t4\t1\t0",
+            "ALLY\t2500\t8000\t1200\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0",
+            "ENEMY\t魔人凯布利斯\t40000\t60000\t1500\t20\t0\t0\t20\t1\t1\t魔人",
+            # Slot 0 already used its skill this turn
+            "SKILL\t0\t0\t兰斯\t900\t101\t兰斯斩\t2\t0\t1\t100\t0\t1\t斩击\t0\t2\t1\t2.00\t0\t0\t0",
+            "BENCH\tLv35 希露\tLv35 希露\t7\t1\t11\t720\t640",
+            "BSK\tLv35 希露\t治疗术\t1\t1\t0\t50\t回复50%HP",
+            "END",
+        ]
+    )
+    (bridge_dir / "state.r10").write_bytes((tsv + "\n").encode("gbk"))
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+    state = adapter.read_state()
+    assert "战中更换领队已就绪" in state.extra_context
+    swap_acts = [a for a in state.available_actions if a.category == "swap"]
+    assert len(swap_acts) == 1
+    assert swap_acts[0].action_id == "swap_p0_Lv35 希露"
+    assert "★克制敌方弱点" in swap_acts[0].description
+    assert "★带治疗" in swap_acts[0].description
+
+    # Execute mid-battle swap -> writes kind=4 with GBK card_id
+    assert adapter.execute(ActionCommand(reasoning="血线告急换上希露治疗", action_id=swap_acts[0].action_id)) is True
+    cmd_lines = (bridge_dir / "command.r10").read_bytes().decode("gbk").splitlines()
+    assert cmd_lines == ["20", "4", "0", "Lv35 希露"]

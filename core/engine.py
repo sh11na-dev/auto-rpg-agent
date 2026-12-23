@@ -271,39 +271,69 @@ class BattleEngine:
         deployed_orgs = {int(s["org_id"]) for s in slots if s.get("card_id")}
         unused_orgs_in_pool = {int(c["org_id"]) for c in pool if int(c["org_id"]) not in deployed_orgs}
         has_fillable_empty_slot = any(not s.get("card_id") for s in slots) and bool(unused_orgs_in_pool)
-        fp = f"{avail_slots}|{bonus_avail_pts}|{active_bonus_idxs}|{tuple(adv_elems)}|{pool_ids}|{cur_slot_ids}"
+
+        # Next-node preview & HP health check (so Boss / strong enemy / low HP / new directive ALWAYS re-evaluates!)
+        selectable_nodes = map_snap.get("selectable") or []
+        next_preview_parts = []
+        is_upcoming_boss_or_battle = False
+        is_upcoming_boss = False
+        for s in selectable_nodes:
+            nt = str(s.get("next_node_type", "") or "")
+            lbl = str(s.get("label", "") or "")
+            combo_txt = f"{nt} {lbl}".lower()
+            if any(k in combo_txt for k in ("boss", "魔人", "强敌", "头目", "大怪", "中boss")):
+                is_upcoming_boss = True
+                is_upcoming_boss_or_battle = True
+            elif any(k in combo_txt for k in ("battle", "enemy", "战", "敌", "怪", "魔物")):
+                is_upcoming_boss_or_battle = True
+            if nt or lbl:
+                next_preview_parts.append(f"{lbl}({nt})" if nt else lbl)
+        next_preview_str = " / ".join(next_preview_parts)
+
+        party_hp = int(map_snap.get("party_hp", 0) or 0)
+        party_max_hp = int(map_snap.get("party_max_hp", 0) or 0)
+        low_hp = party_max_hp > 0 and (party_hp / party_max_hp) < 0.75
 
         with self._lock:
-            if fp == self._last_party_fingerprint:
-                self._last_party_handled_seq = seq
-                return None
             auto_party = bool(self.config.enable_auto_party) and (not self._paused)
             persistent_dir = self._persistent_directive
 
-        # Pre-battle necessity gate: ONLY invoke advisor when something actionable changed:
-        #   1) unspent PartyBonus points, 2) fillable empty party slot,
-        #   3) new quest advantageous elements, or 4) newly acquired deployable card in pool.
+        fp = (
+            f"{avail_slots}|{bonus_avail_pts}|{active_bonus_idxs}|{tuple(adv_elems)}|"
+            f"{pool_ids}|{cur_slot_ids}|{next_preview_str}|{persistent_dir}|{low_hp}"
+        )
+
+        # Flexible pre-battle evaluation trigger:
+        # Always allow AI to re-spec PartyBonus & Party for Boss/strong enemies, low HP,
+        # new directive, unspent bonus points, empty slots, quest change, or newly obtained cards!
         need_reasons: List[str] = []
         if bonus_avail_pts > 0:
             need_reasons.append(f"有{bonus_avail_pts}点未分配部队加成")
         if has_fillable_empty_slot:
             need_reasons.append("有空余出战槽位")
-        prev_adv = ""
-        prev_pool = ""
-        if self._last_party_fingerprint is not None:
+        if is_upcoming_boss:
+            need_reasons.append("前方为Boss/强敌战，需评估针对性加成与配队")
+        elif is_upcoming_boss_or_battle and self._last_party_fingerprint is not None:
             prev_parts = self._last_party_fingerprint.split("|")
-            if len(prev_parts) >= 5:
-                prev_adv, prev_pool = prev_parts[3], prev_parts[4]
+            if len(prev_parts) >= 7 and prev_parts[6] != next_preview_str:
+                need_reasons.append("前方遭遇不同类型战斗节点")
+        if low_hp:
+            need_reasons.append(f"我方当前血线偏低({party_hp}/{party_max_hp})")
+
         if self._last_party_fingerprint is None:
             if not need_reasons:
                 need_reasons.append("首次进入副本评估阵容")
         else:
-            if prev_adv != str(tuple(adv_elems)):
-                need_reasons.append("副本有利属性变化")
-            if prev_pool != str(pool_ids):
-                need_reasons.append("卡池新增可用角色")
+            prev_parts = self._last_party_fingerprint.split("|")
+            if len(prev_parts) >= 8:
+                if prev_parts[3] != str(tuple(adv_elems)):
+                    need_reasons.append("副本有利属性变化")
+                if prev_parts[4] != str(pool_ids):
+                    need_reasons.append("卡池新增可用角色")
+                if prev_parts[7] != persistent_dir and persistent_dir:
+                    need_reasons.append("玩家更新了常驻战术指令")
 
-        if not need_reasons:
+        if fp == self._last_party_fingerprint or not need_reasons:
             with self._lock:
                 self._last_party_fingerprint = fp
                 self._last_party_handled_seq = seq
@@ -345,9 +375,14 @@ class BattleEngine:
         lines = [
             f"触发战前编队检查原因: {'、'.join(need_reasons)}",
             f"当前副本: {map_snap.get('quest_name', '')} | 地点: {map_snap.get('place_name', '')}",
+            f"前方节点预告: {next_preview_str or '未知'}",
             f"副本有利属性: {', '.join(adv_elems) if adv_elems else '无特定'}",
-            f"部队等级={party_snap.get('party_rank', 0)} | 出战位数={avail_slots} | 部队加成可用点数={bonus_avail_pts}/{party_snap.get('bonus_total_pts', 0)}",
+            f"部队等级={party_snap.get('party_rank', 0)} | 当前HP={party_hp}/{party_max_hp if party_max_hp else '?'} | 出战位数={avail_slots} | 部队加成可用点数={bonus_avail_pts}/{party_snap.get('bonus_total_pts', 0)}",
         ]
+        if self.tactical_memory is not None:
+            mem_ctx = self.tactical_memory.format_for_prompt([])
+            if mem_ctx:
+                lines.append(mem_ctx)
         if persistent_dir:
             lines.append(f"玩家常驻指令: {persistent_dir}")
         lines.append("全部可配置部队加成:")

@@ -77,13 +77,14 @@ OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnMapFrame"
+PATCH_MARKER_FUNC = "AutoRPG_OnMapFrameV2"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
     "AutoRPG_FloatToStr",
     "AutoRPG_OnResultFrame",
     "AutoRPG_DumpResult",
+    "AutoRPG_OnMapFrame",
 )
 
 
@@ -320,6 +321,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_SLOT = s_idx("SLOT\t")
     S_POOL = s_idx("POOL\t")
     S_PSK = s_idx("PSK\t")
+    S_BENCH = s_idx("BENCH\t")
+    S_BSK = s_idx("BSK\t")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -375,6 +378,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     ST_BATTLE_LOG_COL = sym.st("BattleLogCollection")
     ST_BATTLE_LOG_LINE = sym.st("BattleLogLine")
     ST_BATTLE_LOG = sym.st("BattleLog")
+    ST_PARTY_CHANGE_ROUND = sym.st("PartyChangeRound")
 
     added_globals_bytes = b"".join(
         [
@@ -443,6 +447,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_BC_COMBO = sym.fn("BattleContext@Combo::get", nr_args=0)
     FN_BC_GET_PLAYER = sym.fn("BattleContext@GetPlayer", nr_args=1)
     FN_BC_LOGS = sym.fn("BattleContext@Logs::get", nr_args=0)
+    FN_BC_PARTY_CHG = sym.fn("BattleContext@PartyChangeRound::get", nr_args=0)
+    FN_PCR_IS_ENABLE = sym.fn("PartyChangeRound@IsEnable::get", nr_args=0)
+    FN_PCR_ROUND = sym.fn("PartyChangeRound@Round::get", nr_args=0)
+    FN_PCR_SET_CHANGED = sym.fn("PartyChangeRound@IsChanged::set", nr_args=1)
+    FN_SEL_RESET_CARD = sym.fn("BattleSkillSelector@ResetCard", nr_args=0)
+    FN_SEL_UPDATE_SEL = sym.fn("BattleSkillSelector@UpdateSelectable", nr_args=0)
+    FN_CS_ERASE_HASTE = sym.fn("CardSwitcher::EraseLeaderHastleNotAvailable", nr_args=0)
 
     FN_ROUND_VAL = sym.fn("BattleRound@Value::get", nr_args=0)
     FN_AP_VAL = sym.fn("ActionPoint@Value::get", nr_args=0)
@@ -470,6 +481,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_PARTY_TOTAL_HP = sym.fn("Party@TotalHp::get", nr_args=0)
     FN_PARTY_AVAIL_CNT = sym.fn("Party@GetAvailableCount", nr_args=0)
     FN_PARTY_GET_LEADER = sym.fn("Party@GetLeader", nr_args=1)
+    FN_PARTY_FIND_CARD = sym.fn("Party@FindIndexFromCardId", nr_args=1)
     FN_PARTY_SET_AUTO = sym.fn("Party@SetCardIdAutoWithIndex", nr_args=2)
     FN_PARTY_RECALC = sym.fn("Party@RecalcStatus", nr_args=0)
 
@@ -562,6 +574,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SQM_ONCLICK = sym.fn("SceneQuestMap@OnClickSelection", nr_args=1)
     FN_QMSV_DISABLE_BTN = sym.fn("QuestMapSelectionView@DisableButton", nr_args=0)
     FN_QMO_PARAM = sym.fn("QuestMapObject@Param::get", nr_args=0)
+    FN_QMO_TYPE = sym.fn("QuestMapObject@MapObjectType::get", nr_args=0)
+    FN_QM_FIND = sym.fn("QuestMap@Find", nr_args=1)
     FN_QMP_PLACENAME = sym.fn("QuestMapParamAccessor@PlaceName::get", nr_args=0)
     FN_QMP_IS_PARTY = sym.fn("QuestMapParamAccessor@IsPartyEnable::get", nr_args=0)
     FN_QMP_GET_DESC = sym.fn("QuestMapParamAccessor@GetDesc", nr_args=0)
@@ -583,6 +597,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     # Struct member offsets (resolved by name)
     M_SB_STACK = sym.member("SceneBattle", "m_sceneStack")
+    M_SB_SELECTOR = sym.member("SceneBattle", "m_selector")
     M_PCP_RANK = sym.member("PlayerCommonParam", "<PartyRank>")
     M_PCP_ITEM_STAR = sym.member("PlayerCommonParam", "<ItemStar>")
     M_CS_ATK = sym.member("CommonStatus", "<Atk>")
@@ -608,6 +623,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SBR_STATE = sym.member("SceneBattleResult", "m_state")
     M_SBR_IS_TREASURE = sym.member("SceneBattleResult", "m_isGetTreasure")
     M_SQM_STACK = sym.member("SceneQuestMap", "m_sceneStack")
+    M_SQM_MAP = sym.member("SceneQuestMap", "m_map")
     M_SQM_SELS = sym.member("SceneQuestMap", "m_selections")
     M_SQM_QUEST = sym.member("SceneQuestMap", "m_quest")
     M_PCC_ORG = sym.member("PlayerCardCollection", "m_org")
@@ -988,6 +1004,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
         _VarSpec("r_log", AinType(AIN_REF_STRUCT, ST_BATTLE_LOG, 0)),                   # 30
         _VarSpec("r_eff", AinType(AIN_REF_STRUCT, ST_SKILL_EFFECT_COL, 0)),             # 31
         _VarSpec("r_elemarr", AinType(80, -1, 1, AinType(AIN_INT, -1, 0))),             # 32
+        _VarSpec("r_pcr", AinType(AIN_REF_STRUCT, ST_PARTY_CHANGE_ROUND, 0)),           # 33
+        _VarSpec("r_org", AinType(AIN_REF_STRUCT, ST_ORG_CARD_COL, 0)),                 # 34
+        _VarSpec("k", AinType(AIN_INT, -1, 0)),                                         # 35
+        _VarSpec("sn", AinType(AIN_INT, -1, 0)),                                        # 36
     ]
     L_I, L_J, L_N, L_M, L_SIDE = 0, 1, 2, 3, 4
     L_ROUND, L_AP, L_COMBO, L_BP, L_CS = 5, 6, 7, 8, 9
@@ -995,7 +1015,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     L_EAC, L_EA, L_ESAC, L_ESA, L_SK = 14, 15, 16, 17, 18
     L_LDR, L_CARD, L_SKARR, L_PB, L_CPBARR, L_CPB = 19, 20, 21, 22, 23, 24
     L_APCOST, L_SC, L_LOGCOL, L_TMPSTR, L_LOGLINE, L_LOG = 25, 26, 27, 28, 29, 30
-    L_EFF, L_ELEMARR = 31, 32
+    L_EFF, L_ELEMARR, L_PCR, L_ORG, L_K, L_SN = 31, 32, 33, 34, 35, 36
 
     cb.emit(OP_FUNC, FN_DUMP_STATE)
     addr_dump = cb.pc
@@ -1029,6 +1049,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_int(lambda: (load_g(G_COMMON_PARAM), cb.emit(OP_PUSH, M_PCP_RANK), cb.emit(OP_REF)))
     tf_write_s(S_TAB)
     tf_write_int(lambda: (load_g(G_COMMON_PARAM), cb.emit(OP_PUSH, M_PCP_ITEM_STAR), cb.emit(OP_REF)))
+    # Mid-battle leader swap status (cols 11..12: can_party_change, party_change_cd)
+    store_owned_ref_l(L_PCR, lambda: emit_method0_on_g(G_BATTLE_CTX, FN_BC_PARTY_CHG))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_PCR, FN_PCR_IS_ENABLE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_PCR, FN_PCR_ROUND))
     tf_write_s(S_NL)
     clear_ref_l(L_ROUND)
     clear_ref_l(L_AP)
@@ -1444,6 +1470,141 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit_jump(OP_JUMP, "ldr_loop")
     cb.label("ldr_end")
 
+    # ---- BENCH CARDS (only dumped when mid-battle Leader Swap is currently enabled!) ----
+    emit_method0_on_l(L_PCR, FN_PCR_IS_ENABLE)
+    cb.emit_jump(OP_IFZ, "bench_done")
+    set_l_int(
+        L_N,
+        lambda: (
+            load_g(G_PLAYER_CARD),
+            cb.emit(OP_PUSH, M_PCC_ORG),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    set_l_int(L_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("b_org_loop")
+    load_l(L_I)
+    load_l(L_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "bench_done")
+    store_owned_ref_l(
+        L_ORG,
+        lambda: (
+            load_g(G_PLAYER_CARD),
+            cb.emit(OP_PUSH, M_PCC_ORG),
+            cb.emit(OP_REF),
+            load_l(L_I),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(L_ORG)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "b_org_next")
+    set_l_int(
+        L_M,
+        lambda: (
+            emit_member_on_l(L_ORG, M_OCC_CARD),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    set_l_int(L_J, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("b_card_loop")
+    load_l(L_J)
+    load_l(L_M)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "b_org_next")
+    store_owned_ref_l(
+        L_CARD,
+        lambda: (
+            emit_member_on_l(L_ORG, M_OCC_CARD),
+            load_l(L_J),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(L_CARD)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "b_card_next")
+    load_l(L_CARD)
+    cb.emit(OP_CALLFUNC, FN_IS_ORG_CARD)
+    cb.emit_jump(OP_IFZ, "b_card_next")
+    # Skip cards already deployed in g_party
+    set_l_str(L_TMPSTR, lambda: emit_method0_on_l(L_CARD, FN_CARD_ID))
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_FIND_CARD)
+    load_l(L_TMPSTR)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "b_card_next")
+    # BENCH\t<card_id>\t<name>\t<org_id>\t<elem>\t<star>\t<atk>\t<hp>\n
+    tf_write_s(S_BENCH)
+    tf_write_clean(lambda: (load_l(L_TMPSTR), cb.emit(OP_A_REF)))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(L_CARD, FN_CARD_VIEW_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ORG_ID))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ELEMENT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_STAR))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_TOTAL_ATK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_TOTAL_HP))
+    tf_write_s(S_NL)
+    # Skills on bench card
+    store_owned_ref_l(L_SKARR, lambda: emit_method0_on_l(L_CARD, FN_CARD_SKILLS))
+    set_l_int(L_SN, lambda: (load_l(L_SKARR), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)))
+    set_l_int(L_K, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("b_sk_loop")
+    load_l(L_K)
+    load_l(L_SN)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "b_sk_end")
+    store_owned_ref_l(
+        L_SK,
+        lambda: (load_l(L_SKARR), load_l(L_K), cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT)),
+    )
+    load_l(L_SK)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "b_sk_next")
+    tf_write_s(S_BSK)
+    tf_write_clean(lambda: (load_l(L_TMPSTR), cb.emit(OP_A_REF)))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_NAME))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_COST_AP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_KIND))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_IS_ATTACK))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_HEAL_PCT))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_DESC))
+    tf_write_s(S_NL)
+    cb.label("b_sk_next")
+    clear_ref_l(L_SK)
+    set_l_int(L_K, lambda: (load_l(L_K), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "b_sk_loop")
+    cb.label("b_sk_end")
+    clear_ref_l(L_SKARR)
+    cb.label("b_card_next")
+    clear_ref_l(L_CARD)
+    set_l_int(L_J, lambda: (load_l(L_J), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "b_card_loop")
+    cb.label("b_org_next")
+    clear_ref_l(L_ORG)
+    set_l_int(L_I, lambda: (load_l(L_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "b_org_loop")
+    cb.label("bench_done")
+    clear_ref_l(L_PCR)
+
     # ---- RECENT BATTLE LOGS (last up to 8 lines from g_battleContext.Logs.m_logLines) ----
     store_owned_ref_l(L_LOGCOL, lambda: emit_method0_on_g(G_BATTLE_CTX, FN_BC_LOGS))
     set_l_int(
@@ -1599,8 +1760,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
         _VarSpec("r_ldr", AinType(AIN_REF_STRUCT, ST_LEADER_CARD, 0)),                  # 6
         _VarSpec("r_ap", AinType(AIN_REF_STRUCT, ST_ACTION_POINT, 0)),                  # 7
         _VarSpec("card_id", AinType(AIN_STRING, -1, 0)),                                # 8
+        _VarSpec("r_pcr", AinType(AIN_REF_STRUCT, ST_PARTY_CHANGE_ROUND, 0)),           # 9
     ]
-    F_TEXT, F_LINES, F_SEQ, F_KIND, F_PIDX, F_SIDX, F_LDR, F_AP, F_CARDID = 0, 1, 2, 3, 4, 5, 6, 7, 8
+    F_TEXT, F_LINES, F_SEQ, F_KIND, F_PIDX, F_SIDX, F_LDR, F_AP, F_CARDID, F_PCR = 0, 1, 2, 3, 4, 5, 6, 7, 8, 9
 
     cb.emit(OP_FUNC, FN_ON_FRAME)
     addr_frame = cb.pc
@@ -1749,7 +1911,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_l(F_KIND)
     cb.emit(OP_PUSH, 3)
     cb.emit(OP_EQUALE)
-    cb.emit_jump(OP_IFZ, "fr_redump")
+    cb.emit_jump(OP_IFZ, "fr_chk_swap")
     store_owned_ref_l(F_AP, lambda: emit_method0_on_g(G_BATTLE_CTX, FN_BC_AP))
     emit_method0_on_l(F_AP, FN_AP_VAL)
     clear_ref_l(F_AP)
@@ -1760,6 +1922,59 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_PUSH, FN_SB_ON_CLICK_DEFENCE)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit(OP_RETURN)
+
+    # kind == 4 -> Mid-Battle Leader Swap (requires PartyChangeRound.IsEnable == 1)
+    #   lines[2] = slot_idx, lines[3] = card_id (string)
+    cb.label("fr_chk_swap")
+    load_l(F_KIND)
+    cb.emit(OP_PUSH, 4)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "fr_redump")
+    store_owned_ref_l(F_PCR, lambda: emit_method0_on_g(G_BATTLE_CTX, FN_BC_PARTY_CHG))
+    emit_method0_on_l(F_PCR, FN_PCR_IS_ENABLE)
+    cb.emit_jump(OP_IFZ, "fr_swap_fail")
+    set_l_str(
+        F_CARDID,
+        lambda: (load_l(F_LINES), cb.emit(OP_PUSH, 3), cb.emit(OP_REF), cb.emit(OP_A_REF)),
+    )
+    load_l(F_CARDID)
+    cb.emit(OP_CALLHLL, HLL_STR_EMPTY[0], HLL_STR_EMPTY[1], -1)
+    cb.emit_jump(OP_IFNZ, "fr_swap_fail")
+    # Apply swap identically to CardSwitcher + SceneBattle@OnClickParty
+    cb.emit(OP_CALLFUNC, FN_CS_ERASE_HASTE)
+    load_g(G_PARTY)
+    cb.emit(OP_PUSH, FN_PARTY_SET_AUTO)
+    load_l(F_PIDX)
+    load_l(F_CARDID)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_CALLMETHOD, 2)
+    emit_method0_on_g(G_PARTY, FN_PARTY_RECALC)
+    load_g(G_BATTLE)
+    cb.emit(OP_PUSH, M_SB_SELECTOR)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SEL_RESET_CARD)
+    cb.emit(OP_CALLMETHOD, 0)
+    load_g(G_BATTLE)
+    cb.emit(OP_PUSH, M_SB_SELECTOR)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SEL_UPDATE_SEL)
+    cb.emit(OP_CALLMETHOD, 0)
+    load_l(F_PCR)
+    cb.emit(OP_PUSH, FN_PCR_SET_CHANGED)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLMETHOD, 1)
+    clear_ref_l(F_PCR)
+    # Re-enable selector (also triggers AutoRPG_OnSelectorEnable(1) -> dumps fresh state.r10!)
+    load_g(G_BATTLE)
+    cb.emit(OP_PUSH, M_SB_SELECTOR)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SEL_SET_CTRL)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("fr_swap_fail")
+    clear_ref_l(F_PCR)
 
     # Race / invalid command fallback: bump seq & republish current state
     cb.label("fr_redump")
@@ -2468,8 +2683,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
         _VarSpec("r_param", AinType(AIN_REF_STRUCT, ST_QM_PARAM, 0)),           # 3
         _VarSpec("r_sel", AinType(AIN_REF_STRUCT, ST_QM_SELECTION, 0)),         # 4
         _VarSpec("r_sparam", AinType(AIN_REF_STRUCT, ST_QM_PARAM, 0)),          # 5
+        _VarSpec("r_nextobj", AinType(AIN_REF_STRUCT, ST_QM_OBJECT, 0)),        # 6
+        _VarSpec("next_id", AinType(AIN_STRING, -1, 0)),                        # 7
     ]
-    MD_I, MD_N, MD_OBJ, MD_PARAM, MD_SEL, MD_SPARAM = 0, 1, 2, 3, 4, 5
+    MD_I, MD_N, MD_OBJ, MD_PARAM, MD_SEL, MD_SPARAM, MD_NEXTOBJ, MD_NEXTID = 0, 1, 2, 3, 4, 5, 6, 7
 
     cb.emit(OP_FUNC, FN_DUMP_MAP)
     addr_dump_map = cb.pc
@@ -2529,6 +2746,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_s(S_TAB)
     tf_write_int(lambda: cb.emit(OP_PUSH, 0))
     cb.label("md_obj_done")
+    # Party HP / MaxHP (cols 5..6)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY, FN_PARTY_HP))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_PARTY, FN_PARTY_TOTAL_HP))
     tf_write_s(S_NL)
     clear_ref_l(MD_PARAM)
     clear_ref_l(MD_OBJ)
@@ -2588,6 +2810,40 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_s(S_EMPTY)
     cb.label("msel_desc_done")
     clear_ref_l(MD_SPARAM)
+    # Next node object type preview (col 8: e.g. battle / boss / event / treasure)
+    tf_write_s(S_TAB)
+    set_l_str(MD_NEXTID, lambda: emit_method0_on_l(MD_SEL, FN_QMS_NEXTNODE))
+    load_l(MD_NEXTID)
+    cb.emit(OP_CALLHLL, HLL_STR_EMPTY[0], HLL_STR_EMPTY[1], -1)
+    cb.emit_jump(OP_IFNZ, "msel_no_ntype")
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, M_SQM_MAP)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "msel_no_ntype")
+    store_owned_ref_l(
+        MD_NEXTOBJ,
+        lambda: (
+            load_g(G_QUESTMAP),
+            cb.emit(OP_PUSH, M_SQM_MAP),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, FN_QM_FIND),
+            load_l(MD_NEXTID),
+            cb.emit(OP_A_REF),
+            cb.emit(OP_CALLMETHOD, 1),
+        ),
+    )
+    load_l(MD_NEXTOBJ)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "msel_no_ntype")
+    tf_write_clean(lambda: emit_method0_on_l(MD_NEXTOBJ, FN_QMO_TYPE))
+    cb.emit_jump(OP_JUMP, "msel_ntype_done")
+    cb.label("msel_no_ntype")
+    tf_write_s(S_EMPTY)
+    cb.label("msel_ntype_done")
+    clear_ref_l(MD_NEXTOBJ)
     tf_write_s(S_NL)
     cb.label("msel_next")
     clear_ref_l(MD_SEL)

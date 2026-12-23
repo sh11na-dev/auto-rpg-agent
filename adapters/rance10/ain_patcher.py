@@ -101,6 +101,8 @@ class _CodeBuilder:
         return self.base_addr + len(self.buf)
 
     def label(self, name: str) -> int:
+        if name in self.labels:
+            raise ValueError(f"Duplicate AIN bytecode label: {name}")
         addr = self.pc
         self.labels[name] = addr
         return addr
@@ -1029,63 +1031,6 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_NAME))
     tf_write_s(S_TAB)
     tf_write_clean(lambda: emit_method0_on_l(L_SK, FN_SKILL_DESC))
-    # Extended combat mechanics fields (cols 14..20):
-    #   card_element, action_proc_type, is_attack, atk_ratio_float, is_enemy_type_match, heal_pct, skill_element
-    tf_write_s(S_TAB)
-    tf_write_int(lambda: emit_method0_on_l(L_CARD, FN_CARD_ELEMENT))
-    tf_write_s(S_TAB)
-    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_ACTION_PROC))
-    tf_write_s(S_TAB)
-    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_IS_ATTACK))
-    tf_write_s(S_TAB)
-    tf_write_float(
-        lambda: (
-            cb.emit(OP_PUSH, 0),
-            load_l(L_SK),
-            cb.emit(OP_CALLFUNC, FN_SKILL_ATK_RATIO),
-        )
-    )
-    tf_write_s(S_TAB)
-    tf_write_int(
-        lambda: (
-            load_l(L_SK),
-            cb.emit(OP_CALLFUNC, FN_ENEMY_TYPE_CHECK),
-        )
-    )
-    tf_write_s(S_TAB)
-    tf_write_int(lambda: emit_method0_on_l(L_SK, FN_SKILL_HEAL_PCT))
-    tf_write_s(S_TAB)
-    # Skill-level extra element from r_sk.Effects.GetValues(6) (composite element support)
-    store_owned_ref_l(L_EFF, lambda: emit_method0_on_l(L_SK, FN_SKILL_EFFECTS))
-    load_l(L_EFF)
-    cb.emit(OP_PUSH, -1)
-    cb.emit(OP_EQUALE)
-    cb.emit_jump(OP_IFNZ, "sk_no_elem")
-    store_owned_ref_l(
-        L_ELEMARR,
-        lambda: (
-            load_l(L_EFF),
-            cb.emit(OP_PUSH, FN_EFF_GET_VALUES),
-            cb.emit(OP_PUSH, 6),
-            cb.emit(OP_CALLMETHOD, 1),
-        ),
-    )
-    load_l(L_ELEMARR)
-    cb.emit(OP_PUSH, -1)
-    cb.emit(OP_EQUALE)
-    cb.emit_jump(OP_IFNZ, "sk_no_elem")
-    load_l(L_ELEMARR)
-    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_INT)
-    cb.emit(OP_PUSH, 0)
-    cb.emit(OP_GT)
-    cb.emit_jump(OP_IFZ, "sk_no_elem")
-    tf_write_int(lambda: (load_l(L_ELEMARR), cb.emit(OP_PUSH, 0), cb.emit(OP_REF)))
-    cb.emit_jump(OP_JUMP, "sk_elem_done")
-    cb.label("sk_no_elem")
-    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
-    cb.label("sk_elem_done")
-    clear_ref_l(L_ELEMARR)
-    clear_ref_l(L_EFF)
     tf_write_s(S_NL)
     cb.label("eact_next")
     clear_ref_l(L_SK)

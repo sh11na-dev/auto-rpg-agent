@@ -54,7 +54,7 @@ def run_pet_overlay(
     skin_dir: Optional[str | Path] = None,
     title_hints: Optional[List[str]] = None,
     start_borderless: bool = False,
-    pet_size: int = 230,
+    pet_size: int = 210,
     bubble_auto_hide_ms: int = 9000,
 ) -> int:
     """Launch the PySide6 desktop pet overlay event loop."""
@@ -96,7 +96,7 @@ def run_pet_overlay(
             self.on_drag_delta = None
             self.on_hover_changed = None
 
-            self.setFixedSize(int(size * 0.84), size + 14)
+            self.setFixedSize(size, size + 14)
             self.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.setCursor(Qt.CursorShape.OpenHandCursor)
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -115,7 +115,7 @@ def run_pet_overlay(
                     pm = QPixmap(str(png_p))
                     if not pm.isNull():
                         self._pixmaps[mood] = pm.scaled(
-                            int(self._size * 0.84),
+                            self._size,
                             self._size,
                             Qt.AspectRatioMode.KeepAspectRatio,
                             Qt.TransformationMode.SmoothTransformation,
@@ -801,7 +801,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Auto-enable reversible borderless fullscreen as soon as the game window appears",
     )
-    parser.add_argument("--size", type=int, default=230, help="Pet avatar height in pixels (default: 230)")
+    parser.add_argument("--size", type=int, default=210, help="Pet avatar size in pixels (default: 210)")
     return parser.parse_args(argv)
 
 

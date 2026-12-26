@@ -46,6 +46,7 @@ class MCPOverlayHUD:
         height: int = 340,
         poll_ms: int = 250,
         start_borderless: bool = False,
+        auto_borderless: bool = False,
     ) -> None:
         self.bridge = bridge
         self.alpha = max(0.35, min(1.0, alpha))
@@ -56,6 +57,8 @@ class MCPOverlayHUD:
         self._expanded_height = height
         self._collapsed_height = 36
         self._poll_ms = max(120, poll_ms)
+        self._auto_borderless = bool(auto_borderless or start_borderless)
+        self._auto_borderless_hwnd: Optional[int] = None
 
         self._window_ctl = BorderlessWindowController(
             title_hints=tuple(title_hints) if title_hints else DEFAULT_TITLE_HINTS
@@ -96,7 +99,7 @@ class MCPOverlayHUD:
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
         if start_borderless:
-            self._on_toggle_borderless()
+            self._try_apply_borderless(silent=True)
 
     def _init_win32_topmost(self) -> None:
         try:
@@ -306,17 +309,28 @@ class MCPOverlayHUD:
         except tk.TclError:
             pass
 
-    def _on_toggle_borderless(self) -> None:
-        res = self._window_ctl.toggle()
+    def _try_apply_borderless(self, *, silent: bool = False) -> None:
+        res = self._window_ctl.enable()
         if res.get("ok"):
-            if res.get("borderless"):
-                self._borderless_btn.configure(text="还原窗口", bg="#1f4d3a")
-                self._append_system_line(f"已切换无边框全屏：{res.get('title', '游戏窗口')}")
-            else:
-                self._borderless_btn.configure(text="无边框", bg="#22304a")
-                self._append_system_line("已还原游戏窗口边框与菜单栏。")
-        else:
+            self._auto_borderless_hwnd = int(res.get("hwnd") or 0) or None
+            self._borderless_btn.configure(text="还原窗口", bg="#1f4d3a")
+            extra = "（已自动退出独占全屏）" if res.get("exited_exclusive_fullscreen") else ""
+            self._append_system_line(f"已切换无边框全屏{extra}：{res.get('title', '游戏窗口')}")
+            self._raise_win32_topmost()
+        elif not silent:
             self._append_system_line(f"无边框切换失败：{res.get('error', '未找到游戏窗口')}")
+
+    def _on_toggle_borderless(self) -> None:
+        if self._window_ctl.is_enabled:
+            self._auto_borderless = False
+            self._auto_borderless_hwnd = None
+            res = self._window_ctl.restore()
+            if res.get("ok"):
+                self._borderless_btn.configure(text="无边框", bg="#22304a")
+                self._append_system_line("已还原游戏窗口边框与菜单栏（自动无边框已暂停）。")
+        else:
+            self._auto_borderless = True
+            self._try_apply_borderless(silent=False)
 
     def _on_toggle_pause(self) -> None:
         self._paused = not self._paused
@@ -427,6 +441,15 @@ class MCPOverlayHUD:
         try:
             self.refresh_once()
             self._topmost_tick += 1
+            if self._auto_borderless and (self._topmost_tick % 4 == 0):
+                hwnd, _ = self._window_ctl.find_window()
+                if hwnd and hwnd != self._auto_borderless_hwnd:
+                    self._try_apply_borderless(silent=True)
+                elif not hwnd and self._auto_borderless_hwnd is not None:
+                    self._auto_borderless_hwnd = None
+                    self._window_ctl._enabled = False
+                    self._window_ctl._saved = None
+                    self._borderless_btn.configure(text="无边框", bg="#22304a")
             if self._win32_hwnd and (self._topmost_tick % 3 == 0):
                 self._raise_win32_topmost()
         except Exception:
@@ -467,7 +490,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Game window title substring for the Borderless toggle (repeatable)",
     )
     parser.add_argument("--alpha", type=float, default=0.86, help="Window opacity (0.35-1.0)")
-    parser.add_argument("--borderless", action="store_true", help="Enable borderless fullscreen immediately on start")
+    parser.add_argument("--borderless", action="store_true", help="Auto-enable borderless fullscreen as soon as the game window appears")
     return parser.parse_args(argv)
 
 
@@ -479,6 +502,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         title_hints=args.title_hint,
         alpha=args.alpha,
         start_borderless=bool(args.borderless),
+        auto_borderless=bool(args.borderless),
     )
     hud.run()
     return 0

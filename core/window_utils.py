@@ -11,6 +11,7 @@ Safe no-op on non-Windows platforms. Always stores the original style, menu bar
 from __future__ import annotations
 
 import platform
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
@@ -179,21 +180,6 @@ class BorderlessWindowController:
         if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
 
-        if self._saved is None:
-            rect = wintypes.RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rect))
-            orig_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
-            orig_ex = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
-            orig_menu = int(user32.GetMenu(hwnd) or 0)
-            self._saved = _SavedWindowState(
-                hwnd=hwnd,
-                title=title,
-                style=orig_style,
-                ex_style=orig_ex,
-                hmenu=orig_menu,
-                rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
-            )
-
         class _MONITORINFO(ctypes.Structure):
             _fields_ = [
                 ("cbSize", wintypes.DWORD),
@@ -215,6 +201,34 @@ class BorderlessWindowController:
             mon_w = int(mi.rcMonitor.right - mi.rcMonitor.left)
             mon_h = int(mi.rcMonitor.bottom - mi.rcMonitor.top)
 
+        # If the game launched in native Exclusive Fullscreen (no caption/menu and covering monitor),
+        # send Alt+Enter first so the game engine cleanly exits D3D exclusive fullscreen into Windowed mode!
+        exited_exclusive = False
+        if self._saved is None:
+            pre_rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(pre_rect))
+            pre_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
+            pre_menu = int(user32.GetMenu(hwnd) or 0)
+            pre_w = int(pre_rect.right - pre_rect.left)
+            pre_h = int(pre_rect.bottom - pre_rect.top)
+            if (pre_style & WS_CAPTION) == 0 and pre_menu == 0 and pre_w >= mon_w and pre_h >= mon_h:
+                exited_exclusive = self._exit_exclusive_fullscreen(user32, hwnd, GWL_STYLE, WS_CAPTION)
+
+        if self._saved is None:
+            rect = wintypes.RECT()
+            user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            orig_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
+            orig_ex = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+            orig_menu = int(user32.GetMenu(hwnd) or 0)
+            self._saved = _SavedWindowState(
+                hwnd=hwnd,
+                title=title,
+                style=orig_style,
+                ex_style=orig_ex,
+                hmenu=orig_menu,
+                rect=(int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)),
+            )
+
         strip_style = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER
         strip_ex = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
         new_style = (self._saved.style & ~strip_style) | WS_POPUP
@@ -233,10 +247,40 @@ class BorderlessWindowController:
         return {
             "ok": True,
             "borderless": True,
+            "exited_exclusive_fullscreen": exited_exclusive,
             "hwnd": hwnd,
             "title": title,
             "geometry": [mon_left, mon_top, mon_w, mon_h],
         }
+
+    @staticmethod
+    def _exit_exclusive_fullscreen(user32: Any, hwnd: int, gwl_style: int, ws_caption: int) -> bool:
+        """Send Alt+Enter to exit native DirectX exclusive fullscreen into Windowed mode."""
+        VK_MENU = 0x12
+        VK_RETURN = 0x0D
+        KEYEVENTF_KEYUP = 0x0002
+        try:
+            user32.SetForegroundWindow(hwnd)
+            time.sleep(0.12)
+            user32.keybd_event(VK_MENU, 0, 0, 0)
+            time.sleep(0.03)
+            user32.keybd_event(VK_RETURN, 0, 0, 0)
+            time.sleep(0.05)
+            user32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+            time.sleep(0.03)
+            user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if not user32.IsWindow(hwnd):
+                    return False
+                st = int(user32.GetWindowLongW(hwnd, gwl_style))
+                if (st & ws_caption) != 0:
+                    time.sleep(0.15)
+                    return True
+                time.sleep(0.1)
+        except Exception:
+            return False
+        return False
 
     def restore(self) -> Dict[str, Any]:
         """Restore the game window's exact original frame, menu bar, and size."""

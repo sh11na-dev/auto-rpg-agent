@@ -111,6 +111,9 @@ def test_mcp_server_registers_and_invokes_all_six_tools():
             "advance_world",
             "execute_action",
             "execute_turn_plan",
+            "post_hud_message",
+            "poll_hud_messages",
+            "toggle_game_borderless",
             "get_session_summary",
             "detach_game",
         }
@@ -177,9 +180,77 @@ def test_mcp_server_real_stdio_jsonrpc_handshake():
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         assert "observe_battle" in tool_names
         assert "execute_turn_plan" in tool_names
+        assert "post_hud_message" in tool_names
+        assert "poll_hud_messages" in tool_names
+        assert "toggle_game_borderless" in tool_names
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def test_mcp_hud_bridge_bidirectional_messaging_and_fork_choice(tmp_path: Path):
+    from adapters.rance10.adapter import Rance10BridgeAdapter
+    from core.mcp_hud_bridge import MCPHudBridge
+
+    bridge_dir = tmp_path / ".autorpg_bridge"
+    bridge_dir.mkdir()
+    adapter = Rance10BridgeAdapter(bridge_dir=bridge_dir)
+    assert adapter.attach() is True
+
+    svc = BattleSessionService(allow_world_actions=True, sleep_fn=lambda _: None)
+    svc.attach_existing_adapter(adapter)
+
+    # 1. Agent posts commentary + fork options to HUD
+    post_res = svc.post_hud_message(
+        text="前面有两条岔路，请选一条。",
+        kind="fork",
+        title="岔路选择",
+        fork_options=[
+            {"index": 0, "branch_type": 0, "label": "走左边刷经验"},
+            {"index": 1, "branch_type": 2, "label": "走右边安全路"},
+        ],
+    )
+    assert post_res["ok"] is True
+    assert len(post_res["fork_options"]) == 2
+
+    hud = MCPHudBridge(bridge_dir)
+    hud_state = hud.read_state()
+    assert len(hud_state["messages"]) == 1
+    assert hud_state["messages"][0]["text"] == "前面有两条岔路，请选一条。"
+    assert len(hud_state["fork_options"]) == 2
+
+    # 2. User types a directive and clicks fork option #2 in HUD
+    hud.send_user_message("这波先保血，别贪超杀", kind="directive")
+    hud.send_user_message("选路：走右边安全路", kind="fork_choice", branch_type=2)
+    # Clicking fork_choice clears active fork buttons automatically
+    assert hud.read_state()["fork_options"] == []
+
+    # 3. User messages are delivered inline inside observe_world() and marked read
+    world = svc.observe_world(wait_seconds=0.0)
+    assert world["ok"] is True
+    assert len(world["user_messages"]) == 2
+    assert world["user_messages"][0]["text"] == "这波先保血，别贪超杀"
+    assert world["user_messages"][1]["kind"] == "fork_choice"
+    assert world["user_messages"][1]["branch_type"] == 2
+
+    # 4. Subsequent poll returns empty until a new message arrives
+    poll_empty = svc.poll_hud_messages(wait_seconds=0.0)
+    assert poll_empty["ok"] is True
+    assert poll_empty["messages"] == []
+    assert poll_empty["paused"] is False
+
+    # 5. Pause toggle propagates to MCP
+    hud.set_paused(True)
+    poll_pause = svc.poll_hud_messages(wait_seconds=0.0)
+    assert poll_pause["paused"] is True
+    assert poll_pause["messages"][0]["kind"] == "pause"
+
+    # 6. Safe borderless toggle returns clean error when no matching window exists
+    bl = svc.toggle_game_borderless(enabled=True, title_hint="__NONEXISTENT_GAME_WINDOW_XYZ__")
+    assert bl["ok"] is False
+    assert bl["borderless"] is False
+
+    svc.detach_game()

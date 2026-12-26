@@ -16,6 +16,7 @@ import tkinter as tk
 from typing import Any, Callable, Dict, Optional
 
 from core.engine import BattleEngine
+from core.window_utils import BorderlessWindowController
 
 
 def format_overlay_feed_item(step: Dict[str, Any]) -> TupleHeaderAndBody:
@@ -109,6 +110,7 @@ class TacticalOverlayWindow:
 
         self._build_ui()
         self._win32_hwnd: Optional[int] = None
+        self._window_ctl = BorderlessWindowController()
         if platform.system() == "Windows":
             self._init_win32_topmost()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -208,6 +210,11 @@ class TacticalOverlayWindow:
 
         self._alpha_btn = tk.Button(self._header, text="透", command=self.toggle_ghost_alpha, **btn_cfg)
         self._alpha_btn.pack(side=tk.RIGHT, padx=2, pady=5)
+
+        self._borderless_btn = tk.Button(
+            self._header, text="无边框", command=self._on_toggle_borderless, **btn_cfg
+        )
+        self._borderless_btn.pack(side=tk.RIGHT, padx=2, pady=5)
 
         self._step_btn = tk.Button(self._header, text="单步", command=self._on_step_once, **btn_cfg)
         self._step_btn.pack(side=tk.RIGHT, padx=2, pady=5)
@@ -572,7 +579,20 @@ class TacticalOverlayWindow:
         self.refresh_once()
         self.root.after(self._poll_ms, self._schedule_poll)
 
+    def _on_toggle_borderless(self) -> None:
+        res = self._window_ctl.toggle()
+        if res.get("ok"):
+            if res.get("borderless"):
+                self._borderless_btn.configure(text="还原", bg="#1f4d3a")
+            else:
+                self._borderless_btn.configure(text="无边框", bg="#22304a")
+
     def close(self) -> None:
+        if self._window_ctl.is_enabled:
+            try:
+                self._window_ctl.restore()
+            except Exception:
+                pass
         self.engine.stop()
         if self._on_close is not None:
             self._on_close()

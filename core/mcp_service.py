@@ -19,7 +19,9 @@ from adapters.mock_rpg import MockRPGAdapter
 from core.config import AppConfig, KnowledgeConfig, load_config
 from core.engine import BattleEngine
 from core.knowledge import KnowledgeProvider
+from core.mcp_hud_bridge import MCPHudBridge
 from core.protocol import ActionCommand, BattleState, diff_battle_states
+from core.window_utils import BorderlessWindowController
 
 
 class BattleSessionService:
@@ -37,6 +39,8 @@ class BattleSessionService:
 
         self._adapter: Optional[BaseAdapter] = None
         self._knowledge_provider: Optional[KnowledgeProvider] = None
+        self._hud_bridge: Optional[MCPHudBridge] = None
+        self._window_ctl = BorderlessWindowController()
         self._prev_raw_state: Optional[BattleState] = None
         self._event_history: List[str] = []
         self._last_fingerprint: Optional[str] = None
@@ -102,6 +106,7 @@ class BattleSessionService:
 
         self._adapter = target_adapter
         self._knowledge_provider = target_adapter.get_knowledge_provider(knowledge_cfg)
+        self._init_hud_bridge(target_adapter)
         self._reset_tracking()
 
         return {
@@ -126,6 +131,7 @@ class BattleSessionService:
             if knowledge_provider is not None
             else adapter.get_knowledge_provider(self.config.knowledge)
         )
+        self._init_hud_bridge(adapter)
         self._reset_tracking()
         return {
             "ok": True,
@@ -142,10 +148,114 @@ class BattleSessionService:
             close_fn = getattr(self._adapter, "close", None)
             if callable(close_fn):
                 close_fn()
+        if self._window_ctl.is_enabled:
+            try:
+                self._window_ctl.restore()
+            except Exception:
+                pass
         self._adapter = None
         self._knowledge_provider = None
+        self._hud_bridge = None
         self._reset_tracking()
         return {"ok": True, "detached": prev_name}
+
+    def _init_hud_bridge(self, adapter: BaseAdapter) -> None:
+        bdir = getattr(adapter, "bridge_dir", None)
+        if bdir is not None:
+            self._hud_bridge = MCPHudBridge(bdir)
+            self._hud_bridge.update_status(
+                adapter=adapter.name,
+                phase="attached",
+                status_line=f"已挂载 {adapter.name} · 等待指令",
+            )
+        else:
+            self._hud_bridge = None
+
+    def _get_or_create_hud_bridge(self) -> MCPHudBridge:
+        if self._hud_bridge is None:
+            bdir = getattr(self._adapter, "bridge_dir", None) if self._adapter is not None else None
+            self._hud_bridge = MCPHudBridge(bdir if bdir is not None else Path(".autorpg_bridge"))
+        return self._hud_bridge
+
+    def _attach_hud_inbox(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Deliver any unread HUD user directives/fork selections inline in tool responses."""
+        if self._hud_bridge is None:
+            return payload
+        res = self._hud_bridge.poll_user_messages(mark_read=True, wait_seconds=0.0)
+        msgs = res.get("messages") or []
+        if msgs:
+            payload["user_messages"] = msgs
+        if res.get("paused"):
+            payload["hud_paused"] = True
+        return payload
+
+    def _sync_hud_world(self, world: Dict[str, Any]) -> None:
+        if self._hud_bridge is None:
+            return
+        phase = str(world.get("phase") or "idle")
+        if phase == "battle" and isinstance(world.get("state"), dict):
+            st = world["state"]
+            res = st.get("resources") or {}
+            ap_s = f"AP {res.get('AP', '?')}/{res.get('max_AP', '?')}" if "AP" in res else ""
+            allies = st.get("allies") or []
+            enemies = st.get("enemies") or []
+            hp_s = f"HP {allies[0].get('hp')}/{allies[0].get('max_hp')}" if allies else ""
+            en_s = f"{enemies[0].get('name')}({enemies[0].get('hp')})" if enemies else ""
+            line = " · ".join(p for p in [f"T{st.get('turn', 1)}", ap_s, hp_s, en_s] if p)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+        elif phase == "battle_info" and isinstance(world.get("battle_info"), dict):
+            bi = world["battle_info"]
+            line = f"战前准备 · {bi.get('enemy_name', '')} ({bi.get('hp', 0)} HP)"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+        elif phase == "quest_map_fork" and isinstance(world.get("map"), dict):
+            ms = world["map"]
+            sels = list(ms.get("selectable") or [])
+            line = f"岔路等待选路 · {ms.get('quest_name', '')} ({len(sels)} 条路)"
+            self._hud_bridge.update_status(phase=phase, status_line=line, fork_options=sels)
+        elif phase == "quest_map" and isinstance(world.get("map"), dict):
+            ms = world["map"]
+            line = f"推图中 · {ms.get('quest_name', '')} · HP {ms.get('party_hp', '?')}/{ms.get('party_max_hp', '?')}"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+        elif phase == "card_select":
+            self._hud_bridge.update_status(phase=phase, status_line="宝箱选卡中...", clear_fork=True)
+
+    def post_hud_message(
+        self,
+        text: str,
+        kind: str = "commentary",
+        title: str = "",
+        fork_options: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Push live commentary, post-battle reflection, or fork choices into the MCP Overlay HUD."""
+        bridge = self._get_or_create_hud_bridge()
+        return bridge.post_message(
+            text=text,
+            kind=kind,
+            title=title,
+            fork_options=fork_options,
+        )
+
+    def poll_hud_messages(
+        self,
+        wait_seconds: float = 0.0,
+        mark_read: bool = True,
+    ) -> Dict[str, Any]:
+        """Read unread directives or clicked fork choices sent from the MCP Overlay HUD."""
+        bridge = self._get_or_create_hud_bridge()
+        return bridge.poll_user_messages(mark_read=mark_read, wait_seconds=wait_seconds)
+
+    def toggle_game_borderless(
+        self,
+        enabled: Optional[bool] = None,
+        title_hint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Enable, restore, or toggle Win32 Borderless Windowed Fullscreen on the game window."""
+        hints = [title_hint] if title_hint else None
+        if enabled is True:
+            return self._window_ctl.enable(title_hints=hints)
+        if enabled is False:
+            return self._window_ctl.restore()
+        return self._window_ctl.toggle(title_hints=hints)
 
     def _reset_tracking(self) -> None:
         self._prev_raw_state = None
@@ -255,7 +365,7 @@ class BattleSessionService:
         }
         if enriched.screenshot_b64:
             payload["has_screenshot"] = True
-        return payload
+        return self._attach_hud_inbox(payload)
 
     def _run_single_validated_step(
         self,
@@ -358,66 +468,76 @@ class BattleSessionService:
             if self._adapter.is_in_battle():
                 raw_state = self._adapter.read_state()
                 enriched = self._merge_and_enrich(raw_state)
-                return {
+                res = {
                     "ok": True,
                     "phase": "battle",
                     "in_battle": True,
                     "supports_turn_plan": self._adapter.supports_turn_plan(),
                     "state": enriched.to_prompt_dict(compact=compact),
                 }
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res)
 
             read_bi = getattr(self._adapter, "read_battle_info", None)
             bi = read_bi() if callable(read_bi) else None
             if bi:
                 read_party = getattr(self._adapter, "read_party_state", None)
-                return {
+                res = {
                     "ok": True,
                     "phase": "battle_info",
                     "in_battle": False,
                     "battle_info": bi,
                     "party": read_party() if callable(read_party) else None,
                 }
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res)
 
             read_card = getattr(self._adapter, "read_card_select", None)
             cs = read_card() if callable(read_card) else None
             if cs:
-                return {
+                res = {
                     "ok": True,
                     "phase": "card_select",
                     "in_battle": False,
                     "card_select": cs,
                 }
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res)
 
             read_map = getattr(self._adapter, "read_map_state", None)
             ms = read_map() if callable(read_map) else None
             if ms:
                 read_party = getattr(self._adapter, "read_party_state", None)
                 selectable = ms.get("selectable") or []
-                return {
+                res = {
                     "ok": True,
                     "phase": "quest_map_fork" if len(selectable) >= 2 else "quest_map",
                     "in_battle": False,
                     "map": ms,
                     "party": read_party() if callable(read_party) else None,
                 }
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res)
 
             read_res = getattr(self._adapter, "read_battle_result", None)
             br = read_res() if callable(read_res) else None
             if br:
-                return {
+                res = {
                     "ok": True,
                     "phase": "battle_result",
                     "in_battle": False,
                     "battle_result": br,
                 }
+                return self._attach_hud_inbox(res)
 
             if time.monotonic() >= deadline:
                 anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
-                return {
+                res = {
                     "ok": True,
                     "phase": "animating" if (callable(anim_fn) and anim_fn()) else "idle",
                     "in_battle": False,
                 }
+                return self._attach_hud_inbox(res)
             self._sleep_fn(0.2)
 
     def advance_world(
@@ -537,11 +657,17 @@ class BattleSessionService:
             return {**step_res, "observation": obs}
 
         obs = self.observe_battle(compact=compact)
-        return {
+        if self._hud_bridge is not None and reasoning.strip():
+            self._hud_bridge.post_message(
+                reasoning.strip(),
+                kind="commentary",
+                title=f"T{step_res.get('turn', '?')} · {step_res.get('action_name', action_id)}",
+            )
+        return self._attach_hud_inbox({
             "ok": True,
             "executed": step_res,
             "observation": obs,
-        }
+        })
 
     def execute_turn_plan(
         self,
@@ -600,7 +726,15 @@ class BattleSessionService:
             executed_trace.append(step_res)
 
         obs = self.observe_battle(compact=compact)
-        return {
+        if self._hud_bridge is not None and executed_trace:
+            chain = " → ".join(str(t.get("action_name", t.get("action_id", ""))) for t in executed_trace)
+            body = reasoning.strip() if reasoning.strip() else chain
+            self._hud_bridge.post_message(
+                body,
+                kind="commentary",
+                title=f"T{initial_turn or '?'} 连招 · {chain}",
+            )
+        return self._attach_hud_inbox({
             "ok": len(executed_trace) > 0,
             "plan_reasoning": reasoning,
             "steps_requested": len(trimmed_steps),
@@ -608,7 +742,7 @@ class BattleSessionService:
             "trace": executed_trace,
             "stopped_reason": stopped_reason,
             "observation": obs,
-        }
+        })
 
     def get_session_summary(self) -> Dict[str, Any]:
         """Return a concise summary ideal for a short-lived battle subagent to hand back to the main chat."""

@@ -170,6 +170,47 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         )
 
     @server.tool(
+        name="post_hud_message",
+        description=(
+            "Push live play-by-play commentary, post-battle reflection, or clickable fork choices "
+            "into the standalone translucent MCP Overlay HUD window (`python -m core.mcp_overlay_ui`)."
+        ),
+    )
+    def post_hud_message(
+        text: str,
+        kind: str = "commentary",
+        title: str = "",
+        fork_options: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        return svc.post_hud_message(text=text, kind=kind, title=title, fork_options=fork_options)
+
+    @server.tool(
+        name="poll_hud_messages",
+        description=(
+            "Read unread user directives or clicked fork selections sent from the standalone MCP Overlay HUD "
+            "(set wait_seconds > 0 to block while waiting for the player to pick a fork route in-game)."
+        ),
+    )
+    def poll_hud_messages(
+        wait_seconds: float = 0.0,
+        mark_read: bool = True,
+    ) -> Dict[str, Any]:
+        return svc.poll_hud_messages(wait_seconds=wait_seconds, mark_read=mark_read)
+
+    @server.tool(
+        name="toggle_game_borderless",
+        description=(
+            "Enable, restore, or toggle reversible Win32 Borderless Windowed Fullscreen on the game window "
+            "so translucent overlay HUDs render cleanly on top (set enabled=True/False or None to toggle)."
+        ),
+    )
+    def toggle_game_borderless(
+        enabled: Optional[bool] = None,
+        title_hint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return svc.toggle_game_borderless(enabled=enabled, title_hint=title_hint)
+
+    @server.tool(
         name="get_session_summary",
         description=(
             "Return a concise battle settlement summary (outcome, turns, steps executed, remaining HP) "

@@ -71,9 +71,9 @@ runtime:
 voice:
   # Voice companion for PySide6 Desktop Pet (TTS + Push-to-Talk STT)
   enabled: true
-  # "auto": use Fish Audio when FISH_AUDIO_API_KEY is configured, otherwise fall back to free edge-tts
+  # "auto": use Fish Audio when FISH_API_KEY is configured, otherwise fall back to free edge-tts
   tts_provider: "auto"
-  fish_audio_api_key_env: "FISH_AUDIO_API_KEY"
+  fish_audio_api_key_env: "FISH_API_KEY"
   fish_audio_api_key: ""
   # Fish Audio voice reference_id (default: 元气少女音)
   fish_audio_reference_id: "d43a973ef6784a8183959c0d115feb7f"

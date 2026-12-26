@@ -90,7 +90,7 @@ class VoiceConfig(BaseModel):
     enabled: bool = True
     tts_provider: Literal["auto", "fish_audio", "edge_tts"] = "auto"
     fish_audio_api_key: Optional[str] = None
-    fish_audio_api_key_env: str = "FISH_AUDIO_API_KEY"
+    fish_audio_api_key_env: str = "FISH_API_KEY"
     fish_audio_reference_id: str = "d43a973ef6784a8183959c0d115feb7f"
     fish_audio_model: str = "s1"
     fish_audio_base_url: str = "https://api.fish.audio/v1/tts"
@@ -102,11 +102,37 @@ class VoiceConfig(BaseModel):
     stt_model_dir: str = ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     stt_language: str = "zh"
 
-    def resolve_fish_api_key(self) -> Optional[str]:
+    def resolve_fish_api_key(self, *, check_registry: bool = True) -> Optional[str]:
         if self.fish_audio_api_key and self.fish_audio_api_key.strip():
             return self.fish_audio_api_key.strip()
-        env_val = os.environ.get(self.fish_audio_api_key_env, "").strip()
-        return env_val or None
+        env_names = list(dict.fromkeys([self.fish_audio_api_key_env, "FISH_API_KEY", "FISH_AUDIO_API_KEY"]))
+        for name in env_names:
+            val = os.environ.get(name, "").strip()
+            if val:
+                return val
+        if check_registry and os.name == "nt":
+            try:
+                import winreg
+
+                for root, subkey in (
+                    (winreg.HKEY_CURRENT_USER, r"Environment"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                ):
+                    try:
+                        with winreg.OpenKey(root, subkey) as k:
+                            for name in env_names:
+                                try:
+                                    val, _ = winreg.QueryValueEx(k, name)
+                                    sval = str(val).strip()
+                                    if sval:
+                                        return sval
+                                except FileNotFoundError:
+                                    continue
+                    except OSError:
+                        continue
+            except Exception:
+                pass
+        return None
 
 
 class AppConfig(BaseModel):

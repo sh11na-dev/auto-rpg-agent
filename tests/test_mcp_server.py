@@ -289,16 +289,19 @@ def test_voice_text_cleanup_homophones_fork_matching_and_fish_config(monkeypatch
     assert match_spoken_fork_choice("安全", forks)["branch_type"] == 2
     assert match_spoken_fork_choice("先回血", forks) is None
 
+    monkeypatch.delenv("FISH_API_KEY", raising=False)
     monkeypatch.delenv("FISH_AUDIO_API_KEY", raising=False)
     vcfg = VoiceConfig()
     assert vcfg.fish_audio_reference_id == "d43a973ef6784a8183959c0d115feb7f"
-    assert vcfg.resolve_fish_api_key() is None
+    assert vcfg.resolve_fish_api_key(check_registry=False) is None
+    monkeypatch.setattr(VoiceConfig, "resolve_fish_api_key", lambda self, **kw: None)
     synth_edge = VoiceSynthesizer(config=vcfg)
     assert "Edge TTS" in synth_edge.active_provider_label
     synth_edge.close()
 
-    monkeypatch.setenv("FISH_AUDIO_API_KEY", "test-fish-key")
-    assert vcfg.resolve_fish_api_key() == "test-fish-key"
+    monkeypatch.undo()
+    monkeypatch.setenv("FISH_API_KEY", "test-fish-key")
+    assert vcfg.resolve_fish_api_key(check_registry=False) == "test-fish-key"
     synth_fish = VoiceSynthesizer(config=vcfg)
     assert "Fish Audio" in synth_fish.active_provider_label
     synth_fish.close()

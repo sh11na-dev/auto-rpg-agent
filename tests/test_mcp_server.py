@@ -254,3 +254,15 @@ def test_mcp_hud_bridge_bidirectional_messaging_and_fork_choice(tmp_path: Path):
     assert bl["borderless"] is False
 
     svc.detach_game()
+
+
+def test_pet_overlay_mood_mapping_and_default_gemini_sprites():
+    from core.pet_overlay_ui import DEFAULT_SKIN_DIR, choose_pet_mood
+
+    assert choose_pet_mood("quest_map_fork") == "alert"
+    assert choose_pet_mood("battle", {"kind": "commentary", "text": "先0费起手垫连击"}) == "thinking"
+    assert choose_pet_mood("idle", {"kind": "review", "text": "1回合无伤超杀掉箱！"}) == "happy"
+    assert choose_pet_mood("idle") == "idle"
+    for mood in ("idle", "thinking", "happy", "alert"):
+        sprite = DEFAULT_SKIN_DIR / f"{mood}.png"
+        assert sprite.exists() and sprite.stat().st_size > 1000

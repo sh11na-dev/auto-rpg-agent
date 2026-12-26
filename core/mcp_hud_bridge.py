@@ -2,9 +2,11 @@
 
 Files inside `bridge_dir`:
   - `mcp_hud_state.json` (Agent -> HUD):
-      Live status header, commentary/review message stream, active fork choice buttons.
+      Live status header, commentary/review message stream, active fork/card choice buttons.
   - `mcp_hud_inbox.json` (HUD -> Agent):
-      User-typed directives, clicked fork selections, and pause/resume toggles.
+      User-typed directives, clicked fork/card selections, and pause/resume toggles.
+  - `mcp_hud_tts.json` (HUD -> Agent):
+      Desktop pet heartbeat and TTS playback progress for Speak-Then-Act synchronization.
 
 Designed for zero external dependencies, atomic Windows-safe `os.replace()` writes,
 and seamless interoperability whether the Agent runs inside `mcp_server.py` or a
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -22,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     raw = json.dumps(payload, ensure_ascii=False, indent=2)
     tmp.write_text(raw, encoding="utf-8")
     for attempt in range(5):
@@ -52,16 +55,42 @@ def _safe_read_json(path: Path) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _normalize_fork_options(fork_options: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Normalize fork/card choice buttons while preserving recommendation metadata."""
+    cleaned: List[Dict[str, Any]] = []
+    for idx, opt in enumerate(fork_options):
+        if not isinstance(opt, dict):
+            continue
+        item: Dict[str, Any] = {
+            "index": int(opt.get("index", idx)),
+            "branch_type": int(opt.get("branch_type", idx)),
+            "label": str(opt.get("label") or opt.get("desc") or f"选项 {idx + 1}"),
+        }
+        if opt.get("kind"):
+            item["kind"] = str(opt["kind"])
+        if "recommended" in opt:
+            item["recommended"] = bool(opt.get("recommended"))
+        if opt.get("reason") is not None and str(opt.get("reason")).strip():
+            item["reason"] = str(opt["reason"]).strip()
+        if opt.get("pick_index") is not None:
+            item["pick_index"] = int(opt["pick_index"])
+        cleaned.append(item)
+    return cleaned
+
+
 class MCPHudBridge:
     """Bidirectional mailbox connecting an MCP Agent session and a standalone Overlay HUD."""
 
     MAX_FEED_MESSAGES = 60
     MAX_INBOX_HISTORY = 100
+    PET_ONLINE_MAX_AGE_SECONDS = 15.0
 
     def __init__(self, bridge_dir: str | Path) -> None:
         self.bridge_dir = Path(bridge_dir)
         self.state_path = self.bridge_dir / "mcp_hud_state.json"
         self.inbox_path = self.bridge_dir / "mcp_hud_inbox.json"
+        self.tts_path = self.bridge_dir / "mcp_hud_tts.json"
+        self._tts_lock = threading.Lock()
 
     def _load_state(self) -> Dict[str, Any]:
         data = _safe_read_json(self.state_path)
@@ -118,17 +147,20 @@ class MCPHudBridge:
         if clear_fork:
             st["fork_options"] = []
         elif fork_options is not None:
-            cleaned: List[Dict[str, Any]] = []
-            for idx, opt in enumerate(fork_options):
-                if isinstance(opt, dict):
-                    cleaned.append(
-                        {
-                            "index": int(opt.get("index", idx)),
-                            "branch_type": int(opt.get("branch_type", idx)),
-                            "label": str(opt.get("label") or opt.get("desc") or f"选项 {idx + 1}"),
-                        }
-                    )
-            st["fork_options"] = cleaned
+            st["fork_options"] = _normalize_fork_options(fork_options)
+        st["updated_at"] = time.time()
+        _atomic_write_json(self.state_path, st)
+        return st
+
+    def clear_stale_interactive_state(
+        self,
+        status_text: str = "游戏未运行 · 待机中",
+    ) -> Dict[str, Any]:
+        """Clear stale fork/card choice buttons and reset header status when game is not running."""
+        st = self._load_state()
+        st["phase"] = "idle"
+        st["fork_options"] = []
+        st["status_line"] = str(status_text)
         st["updated_at"] = time.time()
         _atomic_write_json(self.state_path, st)
         return st
@@ -168,15 +200,7 @@ class MCPHudBridge:
         if clear_fork:
             st["fork_options"] = []
         elif fork_options is not None:
-            st["fork_options"] = [
-                {
-                    "index": int(o.get("index", i)),
-                    "branch_type": int(o.get("branch_type", i)),
-                    "label": str(o.get("label") or o.get("desc") or f"选项 {i + 1}"),
-                }
-                for i, o in enumerate(fork_options)
-                if isinstance(o, dict)
-            ]
+            st["fork_options"] = _normalize_fork_options(fork_options)
         st["updated_at"] = time.time()
         _atomic_write_json(self.state_path, st)
         return {"ok": True, "message": entry, "fork_options": st["fork_options"]}
@@ -184,6 +208,161 @@ class MCPHudBridge:
     def read_state(self) -> Dict[str, Any]:
         """Read current HUD state (called periodically by the Overlay HUD)."""
         return self._load_state()
+
+    # ---- TTS Playback Sync (HUD -> Agent via dedicated mcp_hud_tts.json) ----
+
+    def read_tts_state(self) -> Dict[str, Any]:
+        """Read current desktop pet heartbeat and TTS playback progress."""
+        data = _safe_read_json(self.tts_path)
+        if not data:
+            return {
+                "speaking": False,
+                "current_msg_id": 0,
+                "last_started_msg_id": 0,
+                "last_finished_msg_id": 0,
+                "pet_alive_ts": 0.0,
+                "updated_ts": 0.0,
+            }
+        return {
+            "speaking": bool(data.get("speaking", False)),
+            "current_msg_id": int(data.get("current_msg_id", 0)),
+            "last_started_msg_id": int(data.get("last_started_msg_id", 0)),
+            "last_finished_msg_id": int(data.get("last_finished_msg_id", 0)),
+            "pet_alive_ts": float(data.get("pet_alive_ts", 0.0)),
+            "updated_ts": float(data.get("updated_ts", 0.0)),
+        }
+
+    def is_pet_online(self, max_age_seconds: Optional[float] = None) -> bool:
+        """Return True if the desktop pet heartbeat is fresh within max_age_seconds."""
+        limit = self.PET_ONLINE_MAX_AGE_SECONDS if max_age_seconds is None else float(max_age_seconds)
+        tts = self.read_tts_state()
+        alive_ts = float(tts.get("pet_alive_ts", 0.0))
+        return alive_ts > 0.0 and (time.time() - alive_ts) <= limit
+
+    def report_tts_state(
+        self,
+        *,
+        speaking: Optional[bool] = None,
+        current_msg_id: Optional[int] = None,
+        last_started_msg_id: Optional[int] = None,
+        last_finished_msg_id: Optional[int] = None,
+        pet_alive_ts: Optional[float] = None,
+        touch_alive: bool = True,
+        reset: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically update desktop pet heartbeat and TTS playback progress."""
+        now = time.time()
+        with self._tts_lock:
+            st = self.read_tts_state()
+            if speaking is not None:
+                st["speaking"] = bool(speaking)
+            if current_msg_id is not None:
+                st["current_msg_id"] = int(current_msg_id)
+            if last_started_msg_id is not None:
+                val = int(last_started_msg_id)
+                st["last_started_msg_id"] = val if reset else max(int(st["last_started_msg_id"]), val)
+            if last_finished_msg_id is not None:
+                val = int(last_finished_msg_id)
+                st["last_finished_msg_id"] = val if reset else max(int(st["last_finished_msg_id"]), val)
+            if pet_alive_ts is not None:
+                st["pet_alive_ts"] = float(pet_alive_ts)
+            elif touch_alive:
+                st["pet_alive_ts"] = now
+            st["updated_ts"] = now
+            _atomic_write_json(self.tts_path, st)
+            return st
+
+    def wait_for_speech(
+        self,
+        msg_id: int,
+        mode: str = "finished",
+        timeout: float = 6.0,
+        poll_interval: float = 0.05,
+    ) -> Dict[str, Any]:
+        """Wait for desktop pet TTS to start or finish playing `msg_id`.
+
+        Returns immediately when `mode == 'none'`, `msg_id <= 0`, pet is offline
+        (`pet_alive_ts` stale > 15s), or the user pauses / sends an interrupting message.
+        """
+        norm_mode = str(mode or "none").strip().lower()
+        target_id = int(msg_id or 0)
+        if norm_mode == "none" or target_id <= 0:
+            return {"waited": False, "reason": "skipped", "mode": norm_mode, "msg_id": target_id}
+
+        if norm_mode not in ("started", "finished"):
+            norm_mode = "finished"
+
+        if not self.is_pet_online():
+            return {"waited": False, "reason": "pet_offline", "mode": norm_mode, "msg_id": target_id}
+
+        init_inbox = self._load_inbox()
+        if bool(init_inbox.get("paused", False)):
+            return {"waited": False, "reason": "paused", "mode": norm_mode, "msg_id": target_id}
+        init_next_inbox_id = int(init_inbox.get("next_id", 1))
+
+        start_mono = time.monotonic()
+        deadline = start_mono + max(0.0, float(timeout))
+        while True:
+            tts = self.read_tts_state()
+            elapsed = round(time.monotonic() - start_mono, 3)
+
+            alive_ts = float(tts.get("pet_alive_ts", 0.0))
+            if alive_ts <= 0.0 or (time.time() - alive_ts) > self.PET_ONLINE_MAX_AGE_SECONDS:
+                return {
+                    "waited": elapsed > 0.0,
+                    "reason": "pet_offline",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": elapsed,
+                }
+
+            started_id = int(tts.get("last_started_msg_id", 0))
+            finished_id = int(tts.get("last_finished_msg_id", 0))
+            if norm_mode == "started" and (started_id >= target_id or finished_id >= target_id):
+                return {
+                    "waited": True,
+                    "reason": "started",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": elapsed,
+                }
+            if norm_mode == "finished" and finished_id >= target_id:
+                return {
+                    "waited": True,
+                    "reason": "finished",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": elapsed,
+                }
+
+            inbox = self._load_inbox()
+            if bool(inbox.get("paused", False)):
+                return {
+                    "waited": True,
+                    "reason": "paused",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": elapsed,
+                }
+            if int(inbox.get("next_id", 1)) > init_next_inbox_id:
+                return {
+                    "waited": True,
+                    "reason": "user_interrupted",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": elapsed,
+                }
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {
+                    "waited": True,
+                    "reason": "timeout",
+                    "mode": norm_mode,
+                    "msg_id": target_id,
+                    "elapsed": round(time.monotonic() - start_mono, 3),
+                }
+            time.sleep(min(max(0.02, float(poll_interval)), remaining))
 
     # ---- HUD -> Agent ----
 
@@ -193,8 +372,9 @@ class MCPHudBridge:
         *,
         kind: str = "directive",
         branch_type: Optional[int] = None,
+        pick_index: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """Queue a user directive or fork selection sent from the Overlay HUD to the MCP Agent."""
+        """Queue a user directive or fork/card selection sent from the Overlay HUD to the MCP Agent."""
         clean = (text or "").strip()
         if not clean:
             return {"ok": False, "error": "Empty message."}
@@ -209,6 +389,8 @@ class MCPHudBridge:
         }
         if branch_type is not None:
             msg["branch_type"] = int(branch_type)
+        if pick_index is not None:
+            msg["pick_index"] = int(pick_index)
         msgs = list(inbox.get("messages") or [])
         msgs.append(msg)
         inbox["messages"] = msgs[-self.MAX_INBOX_HISTORY :]
@@ -216,12 +398,16 @@ class MCPHudBridge:
         inbox["updated_at"] = time.time()
         _atomic_write_json(self.inbox_path, inbox)
 
-        # Also echo into HUD feed & clear active fork buttons on fork choice
+        # Also echo into HUD feed & clear active fork/card buttons on choice
+        title_map = {
+            "fork_choice": "你 · 选路",
+            "card_choice": "你 · 选卡",
+        }
         self.post_message(
             clean,
             kind="user",
-            title="你 · 选路" if kind == "fork_choice" else "你 · 指令",
-            clear_fork=(kind == "fork_choice"),
+            title=title_map.get(kind, "你 · 指令"),
+            clear_fork=(kind in ("fork_choice", "card_choice")),
         )
         return {"ok": True, "message": msg}
 

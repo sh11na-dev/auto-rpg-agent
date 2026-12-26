@@ -2,7 +2,7 @@
 
 Appends observation + dispatch functions to `Rance10.ain` using the engine's
 built-in HLLs (`SystemService`, `FileOperation`, `TextFile`, `String`, `Array`)
-and installs 15 byte-verified 6-byte trampolines covering the Rance 10 combat &
+and installs 16 byte-verified 6-byte trampolines covering the Rance 10 combat &
 build loop:
   - In-battle (3):
       1. `SceneBattle@0` -> capture active `SceneBattle` instance
@@ -21,8 +21,11 @@ build loop:
      10. `SceneBattleInformation@0` / pre-battle preview -> dump upcoming enemy & Battle Start
      11. `PartyBonus` / `Party` sync hooks -> apply opt-in bonus toggles & leader formation
      12. Mid-battle leader swap (`PartyChange`) support when unlocked
-  - Opt-in seen-event skip (3):
+  - Opt-in seen-event skip (4):
      13-15. `SceneSummary` hooks -> strictly dormant unless `auto_skip_summary.flag` exists
+     16. `SceneAdv@0` hook -> read-only message skip (`g_已读消息 != 0` & `!g_replayFlag.IsActive`)
+         for seen ADV cutscenes without SummaryData or when SummaryMode is OFF, strictly gated
+         by `auto_skip_summary.flag` and never skipping unread text or choices.
 
 Safety guarantees:
   - Every trampoline validates exact original bytes before patching.
@@ -89,8 +92,94 @@ OP_ENDFUNC = 126
 OP_PUSHGLOBALPAGE = 4
 OP_PUSHLOCALPAGE = 5
 
+# Strict whitelist of AIN v12 opcodes permitted in appended AutoRPG bytecode: opcode -> nr_i32_args
+ALLOWED_PATCH_OPCODES: Dict[int, int] = {
+    OP_PUSH: 1,
+    OP_POP: 0,
+    OP_REF: 0,
+    OP_PUSHGLOBALPAGE: 0,
+    OP_PUSHLOCALPAGE: 0,
+    OP_NOT: 0,
+    OP_ADD: 0,
+    OP_SUB: 0,
+    OP_LT: 0,
+    OP_GT: 0,
+    OP_LTE: 0,
+    OP_GTE: 0,
+    OP_NOTE: 0,
+    OP_EQUALE: 0,
+    OP_ASSIGN: 0,
+    OP_DUP2: 0,
+    OP_JUMP: 1,
+    OP_IFZ: 1,
+    OP_IFNZ: 1,
+    OP_RETURN: 0,
+    OP_CALLFUNC: 1,
+    OP_INC: 0,
+    OP_S_PUSH: 1,
+    OP_S_ADD: 0,
+    OP_S_ASSIGN: 0,
+    OP_CALLHLL: 3,
+    OP_PUSHSTRUCTPAGE: 0,
+    OP_CALLMETHOD: 1,
+    OP_FUNC: 1,
+    OP_SWAP: 0,
+    OP_DELETE: 0,
+    OP_A_REF: 0,
+    OP_DUP: 0,
+    OP_SP_INC: 0,
+    OP_ENDFUNC: 1,
+}
+
+
+def verify_patched_code_whitelist(
+    appended_code: bytes,
+    base_addr: int,
+    total_code_len: int,
+) -> Dict[str, int]:
+    """Decode every instruction in `appended_code` and verify whitelist compliance & jump bounds."""
+    pc = 0
+    end = len(appended_code)
+    insn_count = 0
+    func_count = 0
+    endfunc_count = 0
+    while pc < end:
+        if pc + 2 > end:
+            raise RuntimeError(f"Truncated opcode at appended offset 0x{pc:x}")
+        op = struct.unpack_from("<H", appended_code, pc)[0]
+        if op not in ALLOWED_PATCH_OPCODES:
+            raise RuntimeError(
+                f"Disallowed opcode {op} (0x{op:04x}) at appended addr 0x{base_addr + pc:x}"
+            )
+        nargs = ALLOWED_PATCH_OPCODES[op]
+        step = 2 + 4 * nargs
+        if pc + step > end:
+            raise RuntimeError(f"Truncated operand for opcode {op} at appended offset 0x{pc:x}")
+        if op in (OP_JUMP, OP_IFZ, OP_IFNZ):
+            target = struct.unpack_from("<i", appended_code, pc + 2)[0]
+            if target < 0 or target >= total_code_len:
+                raise RuntimeError(
+                    f"Out-of-bounds jump target 0x{target:x} at appended addr 0x{base_addr + pc:x}"
+                )
+        elif op == OP_FUNC:
+            func_count += 1
+        elif op == OP_ENDFUNC:
+            endfunc_count += 1
+        pc += step
+        insn_count += 1
+    if func_count != endfunc_count:
+        raise RuntimeError(
+            f"Mismatched FUNC/ENDFUNC count in appended code: {func_count} vs {endfunc_count}"
+        )
+    return {
+        "instructions": insn_count,
+        "functions": func_count,
+        "bytes": end,
+    }
+
+
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnPopupFrame"
+PATCH_MARKER_FUNC = "AutoRPG_OnAdvSkipFrame"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
@@ -100,6 +189,7 @@ LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_OnMapFrame",
     "AutoRPG_OnMapFrameV2",
     "AutoRPG_OnBInfoFrame",
+    "AutoRPG_OnPopupFrame",
 )
 
 
@@ -374,6 +464,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_MAPCARD_TICK = orig_glob_count + 24
     G_SUMMARY = orig_glob_count + 25
     G_SUMMARY_TICK = orig_glob_count + 26
+    G_ADV = orig_glob_count + 27
+    G_ADV_TICK = orig_glob_count + 28
+    G_ADV_AUTOSKIP = orig_glob_count + 29
+    NUM_ADDED_GLOBALS = 30
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
     ST_SCENE_BINFO = sym.st("SceneBattleInformation")
@@ -383,6 +477,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     ST_SCENE_NEWCARD = sym.st("ScenePlayerDetailNewCard")
     ST_SCENE_MAPCARD = sym.st("SceneQuestMapGetCardDialog")
     ST_SCENE_SUMMARY = sym.st("SceneSummary")
+    ST_SCENE_ADV = sym.st("SceneAdv")
     ST_QUEST = sym.st("Quest")
     ST_QM_OBJECT = sym.st("QuestMapObject")
     ST_QM_PARAM = sym.st("QuestMapParamAccessor")
@@ -444,6 +539,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_mapcard_tick", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_summary", AinType(AIN_REF_STRUCT, ST_SCENE_SUMMARY, 0), -1, enc),
             _pack_global_var("g_autorpg_summary_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_adv", AinType(AIN_REF_STRUCT, ST_SCENE_ADV, 0), -1, enc),
+            _pack_global_var("g_autorpg_adv_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_adv_autoskip", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -456,6 +554,11 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_ENEMY = sym.glob("g_enemy")
     G_BATTLE_CTX = sym.glob("g_battleContext")
     G_BATTLE_RESULT = sym.glob("g_battleResult")
+    G_ADV_MSG_WIN = sym.glob("g_advMessageWindow")
+    G_ADV_MODE = sym.glob("g_advMode")
+    G_REPLAY_FLAG = sym.glob("g_replayFlag")
+    G_MSG_IS_READ = sym.glob("message::detail::g_已读消息")
+    G_MSG_WAIT_KEY = sym.glob("message::detail::g_bMessageWaitKey")
 
     HLL_SYS_GAMEFOLDER = sym.hll("SystemService", "GetGameFolderPath", 0)
     HLL_FO_EXIST = sym.hll("FileOperation", "ExistFile", 1)
@@ -573,6 +676,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_SSUM_CTOR = sym.fn("SceneSummary@0", nr_args=2)
     FN_SSUM_INIT2 = sym.fn("SceneSummary@2", nr_args=0)
     FN_SSUM_EXIT = sym.fn("SceneSummary@Exit", nr_args=1)
+    FN_SADV_CTOR = sym.fn("SceneAdv@0", nr_args=6)
+    FN_SADV_INIT2 = sym.fn("SceneAdv@2", nr_args=0)
+    FN_REPLAY_IS_ACTIVE = sym.fn("ReplayFlag@IsActive::get", nr_args=0)
+    FN_MSG_SKIP_PERM = sym.fn("message::detail::IsMessageSkipPermission", nr_args=0)
+    FN_MSG_SKIP_GET = sym.fn("message::detail::快进模式确认", nr_args=0)
+    FN_MSG_SKIP_SET = sym.fn("message::detail::快进模式设定", nr_args=1)
+    FN_MSG_SKIP_UPD = sym.fn("message::detail::快进中フラグ更新", nr_args=0)
+    FN_CFG_SKIP_ALL = sym.fn("AFL_Config_GetSkipAllMessage", nr_args=0)
+    FN_END_WAIT_CLICK = sym.fn("AFL_Parts_EndWaitForClick", nr_args=1)
     FN_BR_TREASURE = sym.fn("BattleResult@GetTotalPerTreasure", nr_args=0)
     FN_BR_EXP = sym.fn("BattleResult@GetTotalExp", nr_args=0)
     FN_PCP_TREASURE_MISS = sym.fn("PlayerCommonParam@TreasureNotGetCount::get", nr_args=0)
@@ -688,6 +800,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_SMC_STACK = sym.member("SceneQuestMapGetCardDialog", "m_sceneStack")
     M_SMC_FADEOUT = sym.member("SceneQuestMapGetCardDialog", "m_isFadeOut")
     M_SSUM_STACK = sym.member("SceneSummary", "m_sceneStack")
+    M_SADV_STACK = sym.member("SceneAdv", "m_sceneStack")
+    M_AM_IS_SKIP = sym.member("AdvModeInfo", "IsSkipMode")
     M_SQM_STACK = sym.member("SceneQuestMap", "m_sceneStack")
     M_SQM_MAP = sym.member("SceneQuestMap", "m_map")
     M_SQM_SELS = sym.member("SceneQuestMap", "m_selections")
@@ -734,6 +848,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_BINFO_READY = orig_fn_count + 25
     FN_ON_BINFO_FRAME = orig_fn_count + 26
     FN_ON_POPUP_FRAME = orig_fn_count + 27
+    FN_ON_ADV_SKIP_FRAME = orig_fn_count + 28
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -2082,6 +2197,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_MAP_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_BINFO_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_POPUP_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_ADV_SKIP_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -3995,6 +4111,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_g(G_NEWCARD)
     cb.emit(OP_PUSH, M_SNC_STACK)
     cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_chk_mapcard")
+    load_g(G_NEWCARD)
+    cb.emit(OP_PUSH, M_SNC_STACK)
+    cb.emit(OP_REF)
     cb.emit(OP_PUSH, FN_SS_IS_FINISH)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFNZ, "pf_newcard_clear")
@@ -4039,6 +4161,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_g(G_MAPCARD)
     cb.emit(OP_PUSH, M_SMC_STACK)
     cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_chk_summary")
+    load_g(G_MAPCARD)
+    cb.emit(OP_PUSH, M_SMC_STACK)
+    cb.emit(OP_REF)
     cb.emit(OP_PUSH, FN_SS_IS_FINISH)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFNZ, "pf_mapcard_clear")
@@ -4079,6 +4207,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     load_g(G_SUMMARY)
     cb.emit(OP_PUSH, M_SSUM_STACK)
     cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "pf_ret")
+    load_g(G_SUMMARY)
+    cb.emit(OP_PUSH, M_SSUM_STACK)
+    cb.emit(OP_REF)
     cb.emit(OP_PUSH, FN_SS_IS_FINISH)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFNZ, "pf_summary_clear")
@@ -4111,7 +4245,178 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_POPUP_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_popup_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
+        _pack_func_entry(addr_popup_frame, "AutoRPG_OnPopupFrame", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 28: AutoRPG_OnAdvSkipFrame() -> void
+    #   Safely drives native read-only skip inside `SceneAdv@RunAdv` for seen
+    #   story cutscenes that bypassed `SceneSummary` (either lacking SummaryData
+    #   or with SummaryMode disabled in game config).
+    #
+    #   7-layer safety invariants:
+    #     1. Strictly gated on `auto_skip_summary.flag` (opt-in + F8 pause safe).
+    #     2. Only active while `g_advMessageWindow != -1` and `SceneAdv` is the
+    #        topmost active scene (`m_sceneStack != -1 && !IsFinish && IsActive`).
+    #     3. Never triggers in Replay mode (`!g_replayFlag.IsActive()`).
+    #     4. Never triggers during in-ADV choices (`AdvSelection` has wait_key=0).
+    #     5. Respects engine `IsMessageSkipPermission()`.
+    #     6. Hard per-line read-only lock (`message::detail::g_已读消息 != 0`);
+    #        immediately halts on the very first unread line (0-frame latency).
+    #     7. If player enabled `AFL_Config_GetSkipAllMessage()`, never enables
+    #        global skip mode — instead advances only the verified-read line via
+    #        `AFL_Parts_EndWaitForClick(0)`; cleans `g_advMode.IsSkipMode` on exit.
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_ON_ADV_SKIP_FRAME)
+    addr_adv_skip = cb.pc
+
+    # --- A. Outside SceneAdv@RunAdv (`g_advMessageWindow == -1`) ---
+    load_g(G_ADV_MSG_WIN)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "adv_in_run")
+
+    # Clean up any skip mode we activated and avoid polluting g_advMode.IsSkipMode
+    load_g(G_ADV_AUTOSKIP)
+    cb.emit_jump(OP_IFZ, "adv_out_chk_ref")
+    set_g_int(G_ADV_AUTOSKIP, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
+    cb.emit_jump(OP_IFZ, "adv_out_clr_mode")
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_SET)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_UPD)
+    cb.label("adv_out_clr_mode")
+    load_g(G_ADV_MODE)
+    cb.emit(OP_PUSH, M_AM_IS_SKIP)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_ASSIGN)
+    cb.emit(OP_POP)
+
+    cb.label("adv_out_chk_ref")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, M_SADV_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, M_SADV_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    clear_ref_g(G_ADV)
+    set_g_int(G_ADV_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit_jump(OP_JUMP, "adv_ret")
+
+    # --- B. Inside SceneAdv@RunAdv (`g_advMessageWindow != -1`) ---
+    cb.label("adv_in_run")
+    # 1) Never auto-skip during Replay mode
+    load_g(G_REPLAY_FLAG)
+    cb.emit(OP_PUSH, FN_REPLAY_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+
+    # 2) Verify captured SceneAdv & active top SceneStack (yield on menus/save/load/config)
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, M_SADV_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, M_SADV_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "adv_chk_active")
+    clear_ref_g(G_ADV)
+    cb.emit_jump(OP_JUMP, "adv_stop_if_auto")
+
+    cb.label("adv_chk_active")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, M_SADV_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
+
+    # 3) Respect engine skip permission & strict per-line read flag
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_PERM)
+    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
+    load_g(G_MSG_IS_READ)
+    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
+
+    # 4) Only engage during message click-wait (`g_bMessageWaitKey != 0`);
+    #    in-ADV choices (`AdvSelection@Show`) run with `g_bMessageWaitKey == 0`.
+    load_g(G_MSG_WAIT_KEY)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+
+    # 5) Throttle disk flag probe (every 6 frames when idle, every 12 frames while auto-skipping)
+    set_g_int(G_ADV_TICK, lambda: (load_g(G_ADV_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_ADV_AUTOSKIP)
+    cb.emit_jump(OP_IFZ, "adv_wait_idle_tick")
+    load_g(G_ADV_TICK)
+    cb.emit(OP_PUSH, 12)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "adv_reset_tick")
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    cb.emit_jump(OP_JUMP, "adv_reset_tick")
+
+    cb.label("adv_wait_idle_tick")
+    load_g(G_ADV_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+
+    cb.label("adv_reset_tick")
+    set_g_int(G_ADV_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_SKIP_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
+
+    # 6) Safe read-only skip dispatch
+    cb.emit(OP_CALLFUNC, FN_CFG_SKIP_ALL)
+    cb.emit_jump(OP_IFNZ, "adv_single_line_skip")
+    set_g_int(G_ADV_AUTOSKIP, lambda: cb.emit(OP_PUSH, 1))
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_SET)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_UPD)
+    cb.emit_jump(OP_JUMP, "adv_ret")
+
+    # Fallback when user enabled SkipAllMessage in game config: only advance this verified-read line
+    cb.label("adv_single_line_skip")
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_END_WAIT_CLICK)
+    cb.emit_jump(OP_JUMP, "adv_ret")
+
+    cb.label("adv_stop_if_auto")
+    load_g(G_ADV_AUTOSKIP)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    set_g_int(G_ADV_AUTOSKIP, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_SET)
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_UPD)
+
+    cb.label("adv_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_ADV_SKIP_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_adv_skip, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
     )
 
     # =========================================================================
@@ -4397,7 +4702,23 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     set_g_int(G_SUMMARY_TICK, lambda: cb.emit(OP_PUSH, 0))
     cb.emit(OP_JUMP, ssum0_addr + 14)
 
-    # Finalize appended code & apply all 15 exact 6-byte JUMP patches
+    # 16. SceneAdv@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    sadv0_addr = ain.functions[FN_SADV_CTOR].address
+    expected_sadv0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SADV_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[sadv0_addr : sadv0_addr + 14]) != expected_sadv0:
+        raise ValueError(f"Unexpected SceneAdv@0 prologue at 0x{sadv0_addr:x}")
+    sadv0_patch_addr = sadv0_addr + 8
+    tramp_sadv0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_ADV, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_ADV_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, sadv0_addr + 14)
+
+    # Finalize appended code & apply all 16 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -4414,7 +4735,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, snc_patch_addr, OP_JUMP, tramp_snc)
     struct.pack_into("<Hi", orig_code, smc0_patch_addr, OP_JUMP, tramp_smc0)
     struct.pack_into("<Hi", orig_code, ssum0_patch_addr, OP_JUMP, tramp_ssum0)
+    struct.pack_into("<Hi", orig_code, sadv0_patch_addr, OP_JUMP, tramp_sadv0)
     new_code = bytes(orig_code) + appended_code
+
+    # Strict whitelist bytecode validation on all appended instructions & jump targets
+    whitelist_stats = verify_patched_code_whitelist(
+        appended_code=appended_code,
+        base_addr=orig_code_len,
+        total_code_len=len(new_code),
+    )
 
     # ---- Reassemble plain AIN bytes preserving every other section verbatim ----
     func_start, func_end = ain.sections["FUNC"]
@@ -4431,7 +4760,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     old_glob_cnt = struct.unpack_from("<i", plain, glob_start + 4)[0]
     new_glob_sec = (
         b"GLOB"
-        + struct.pack("<i", old_glob_cnt + 27)
+        + struct.pack("<i", old_glob_cnt + NUM_ADDED_GLOBALS)
         + plain[glob_start + 8 : glob_end]
         + added_globals_bytes
     )
@@ -4468,15 +4797,16 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     verified = parse_ain_bytes(patched_plain, encoding=enc)
     if len(verified.functions) != old_fn_cnt + len(func_entries):
         raise RuntimeError("Self-verification failed: function count mismatch after patching.")
-    if len(verified.globals) != old_glob_cnt + 27:
+    if len(verified.globals) != old_glob_cnt + NUM_ADDED_GLOBALS:
         raise RuntimeError("Self-verification failed: global count mismatch after patching.")
 
     return patched_plain, {
         "already_patched": False,
         "added_functions": len(func_entries),
-        "added_globals": 27,
+        "added_globals": NUM_ADDED_GLOBALS,
         "added_strings": len(added_strings),
         "added_code_bytes": len(appended_code),
+        "whitelist_verified": whitelist_stats,
         "hooks": {
             "SceneBattle@0": hex(sb0_patch_addr),
             "BattleSkillSelector@SetControlEnable": hex(sel_patch_addr),
@@ -4493,5 +4823,6 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "ScenePlayerDetailNewCard@RunLambda": hex(snc_patch_addr),
             "SceneQuestMapGetCardDialog@0": hex(smc0_patch_addr),
             "SceneSummary@0": hex(ssum0_patch_addr),
+            "SceneAdv@0": hex(sadv0_patch_addr),
         },
     }

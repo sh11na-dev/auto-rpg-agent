@@ -23,6 +23,29 @@ from core.mcp_hud_bridge import MCPHudBridge
 from core.protocol import ActionCommand, BattleState, diff_battle_states
 from core.window_utils import BorderlessWindowController
 
+_NORMAL_RARITY_LABELS = frozenset({"", "normal", "0", "通常", "common", "普通"})
+_STABLE_NON_BATTLE_PHASES = frozenset(
+    {"card_select", "quest_map", "quest_map_fork", "battle_info", "battle_result"}
+)
+
+
+def _annotate_card_select(cs: Dict[str, Any]) -> Dict[str, Any]:
+    """Annotate treasure card selection with rarity/event info and auto-pick-best policy."""
+    annotated = dict(cs)
+    candidates = list(cs.get("candidates") or [])
+    is_rare_or_event = False
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        rare = str(cand.get("rare_type") or "").strip().lower()
+        event_text = str(cand.get("on_get_event") or "").strip()
+        if (rare and rare not in _NORMAL_RARITY_LABELS) or bool(event_text):
+            is_rare_or_event = True
+            break
+    annotated["is_rare_or_event_chest"] = is_rare_or_event
+    annotated["recommended_policy"] = "auto_pick_best"
+    return annotated
+
 
 class BattleSessionService:
     """Manages one attached RPG adapter session for MCP / external Agent control."""
@@ -177,11 +200,16 @@ class BattleSessionService:
             self._hud_bridge = MCPHudBridge(bdir if bdir is not None else Path(".autorpg_bridge"))
         return self._hud_bridge
 
-    def _attach_hud_inbox(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Deliver any unread HUD user directives/fork selections inline in tool responses."""
+    def _attach_hud_inbox(
+        self,
+        payload: Dict[str, Any],
+        *,
+        consume_inbox: bool = True,
+    ) -> Dict[str, Any]:
+        """Deliver unread HUD user directives/fork selections inline in tool responses."""
         if self._hud_bridge is None:
             return payload
-        res = self._hud_bridge.poll_user_messages(mark_read=True, wait_seconds=0.0)
+        res = self._hud_bridge.poll_user_messages(mark_read=consume_inbox, wait_seconds=0.0)
         msgs = res.get("messages") or []
         if msgs:
             payload["user_messages"] = msgs
@@ -211,13 +239,34 @@ class BattleSessionService:
             ms = world["map"]
             sels = list(ms.get("selectable") or [])
             line = f"岔路等待选路 · {ms.get('quest_name', '')} ({len(sels)} 条路)"
-            self._hud_bridge.update_status(phase=phase, status_line=line, fork_options=sels)
+            # Preserve agent-authored recommendation metadata if already posted for the same fork
+            existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
+            existing_bts = {int(o.get("branch_type", -1)) for o in existing_opts if isinstance(o, dict)}
+            new_bts = {int(o.get("branch_type", -1)) for o in sels if isinstance(o, dict)}
+            has_rec_meta = any(
+                isinstance(o, dict) and ("recommended" in o or o.get("reason"))
+                for o in existing_opts
+            )
+            self._hud_bridge.update_status(
+                phase=phase,
+                status_line=line,
+                fork_options=None if (has_rec_meta and existing_bts == new_bts and bool(new_bts)) else sels,
+            )
         elif phase == "quest_map" and isinstance(world.get("map"), dict):
             ms = world["map"]
             line = f"推图中 · {ms.get('quest_name', '')} · HP {ms.get('party_hp', '?')}/{ms.get('party_max_hp', '?')}"
             self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
         elif phase == "card_select":
-            self._hud_bridge.update_status(phase=phase, status_line="宝箱选卡中...", clear_fork=True)
+            existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
+            has_card_opts = any(
+                isinstance(o, dict) and str(o.get("kind") or "") == "card_select"
+                for o in existing_opts
+            )
+            self._hud_bridge.update_status(
+                phase=phase,
+                status_line="宝箱选卡中...",
+                clear_fork=not has_card_opts,
+            )
 
     def post_hud_message(
         self,
@@ -225,15 +274,26 @@ class BattleSessionService:
         kind: str = "commentary",
         title: str = "",
         fork_options: Optional[List[Dict[str, Any]]] = None,
+        wait_for_speech: str = "none",
+        speech_timeout: float = 6.0,
     ) -> Dict[str, Any]:
-        """Push live commentary, post-battle reflection, or fork choices into the MCP Overlay HUD."""
+        """Push live commentary, post-battle reflection, or confirm-before-act choices to the HUD."""
         bridge = self._get_or_create_hud_bridge()
-        return bridge.post_message(
+        res = bridge.post_message(
             text=text,
             kind=kind,
             title=title,
             fork_options=fork_options,
         )
+        mode = str(wait_for_speech or "none").strip().lower()
+        if mode != "none" and isinstance(res.get("message"), dict):
+            msg_id = int(res["message"].get("id", 0))
+            res["speech_sync"] = bridge.wait_for_speech(
+                msg_id,
+                mode=mode,
+                timeout=float(speech_timeout),
+            )
+        return res
 
     def poll_hud_messages(
         self,
@@ -454,10 +514,46 @@ class BattleSessionService:
                 continue
             return
 
+    def _wait_until_post_step_settled(
+        self,
+        max_wait_seconds: float = 10.0,
+        poll_seconds: float = 0.2,
+    ) -> Dict[str, Any]:
+        """Wait for transient `animating` phases (e.g. enemy turn) to settle into a stable phase."""
+        if self._adapter is None:
+            return {"ok": False, "phase": "idle", "in_battle": False}
+
+        has_anim_check = callable(getattr(self._adapter, "is_awaiting_animation", None))
+        deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+        max_polls = max(5, int(max_wait_seconds / max(0.05, poll_seconds)) + 2)
+        idle_streak = 0
+        world: Dict[str, Any] = {"ok": True, "phase": "idle", "in_battle": False}
+
+        for _ in range(max_polls):
+            world = self.observe_world(compact=True, wait_seconds=0.0, consume_inbox=False)
+            phase = str(world.get("phase") or "idle")
+            if phase == "battle" or phase in _STABLE_NON_BATTLE_PHASES:
+                return world
+            if phase == "idle":
+                if not has_anim_check:
+                    return world
+                idle_streak += 1
+                if idle_streak >= 3:
+                    return world
+            else:
+                # phase == "animating"
+                idle_streak = 0
+
+            if time.monotonic() >= deadline:
+                return world
+            self._sleep_fn(poll_seconds)
+        return world
+
     def observe_world(
         self,
         compact: bool = True,
         wait_seconds: float = 0.0,
+        consume_inbox: bool = True,
     ) -> Dict[str, Any]:
         """Unified observation across battle, pre-battle info, card select, quest map, and battle result."""
         if self._adapter is None:
@@ -476,7 +572,7 @@ class BattleSessionService:
                     "state": enriched.to_prompt_dict(compact=compact),
                 }
                 self._sync_hud_world(res)
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             read_bi = getattr(self._adapter, "read_battle_info", None)
             bi = read_bi() if callable(read_bi) else None
@@ -490,19 +586,20 @@ class BattleSessionService:
                     "party": read_party() if callable(read_party) else None,
                 }
                 self._sync_hud_world(res)
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             read_card = getattr(self._adapter, "read_card_select", None)
             cs = read_card() if callable(read_card) else None
             if cs:
+                annotated_cs = _annotate_card_select(cs)
                 res = {
                     "ok": True,
                     "phase": "card_select",
                     "in_battle": False,
-                    "card_select": cs,
+                    "card_select": annotated_cs,
                 }
                 self._sync_hud_world(res)
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             read_map = getattr(self._adapter, "read_map_state", None)
             ms = read_map() if callable(read_map) else None
@@ -517,7 +614,7 @@ class BattleSessionService:
                     "party": read_party() if callable(read_party) else None,
                 }
                 self._sync_hud_world(res)
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             read_res = getattr(self._adapter, "read_battle_result", None)
             br = read_res() if callable(read_res) else None
@@ -528,7 +625,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "battle_result": br,
                 }
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             if time.monotonic() >= deadline:
                 anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
@@ -537,7 +634,7 @@ class BattleSessionService:
                     "phase": "animating" if (callable(anim_fn) and anim_fn()) else "idle",
                     "in_battle": False,
                 }
-                return self._attach_hud_inbox(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
             self._sleep_fn(0.2)
 
     def advance_world(
@@ -550,8 +647,17 @@ class BattleSessionService:
         auto_result: Optional[bool] = None,
         auto_skip_summary: Optional[bool] = None,
         wait_seconds: float = 4.0,
+        say: str = "",
+        say_kind: str = "status",
+        wait_for_speech: str = "finished",
+        speech_timeout: float = 6.0,
+        fast_forward_max_tiles: int = 0,
     ) -> Dict[str, Any]:
-        """Execute a non-battle dungeon/prep action (`start_battle`, `advance_map`, `pick_card`, `apply_party_ops`, `set_auto_result`)."""
+        """Execute a non-battle dungeon/prep action with optional Speak-Then-Act and linear fast-forward.
+
+        Supported actions: `start_battle`, `advance_map`, `pick_card`, `apply_party_ops`,
+        `set_auto_result`, `fast_forward`.
+        """
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
         if not self.allow_world_actions:
@@ -562,6 +668,26 @@ class BattleSessionService:
                     "Start MCP with `--allow-world-actions` or construct BattleSessionService(allow_world_actions=True)."
                 ),
             }
+
+        speech_sync: Optional[Dict[str, Any]] = None
+        if say and say.strip():
+            bridge = self._get_or_create_hud_bridge()
+            post_res = bridge.post_message(say.strip(), kind=say_kind or "status")
+            msg_id = int((post_res.get("message") or {}).get("id", 0))
+            speech_sync = bridge.wait_for_speech(
+                msg_id,
+                mode=wait_for_speech,
+                timeout=float(speech_timeout),
+            )
+            if speech_sync.get("reason") in ("paused", "user_interrupted"):
+                world_now = self.observe_world(compact=True, wait_seconds=0.0)
+                return {
+                    "ok": True,
+                    "action": action,
+                    "interrupted": True,
+                    "speech_sync": speech_sync,
+                    "world": world_now,
+                }
 
         if auto_result is not None:
             sync_fn = getattr(self._adapter, "set_auto_advance_result", None)
@@ -596,13 +722,76 @@ class BattleSessionService:
             ok = bool(fn(seq, pick_index)) if callable(fn) else False
         elif action == "set_auto_result":
             ok = True
+        elif action == "fast_forward":
+            ok = True
         else:
             return {"ok": False, "error": f"Unknown world action '{action}'."}
 
-        if ok and wait_seconds > 0:
+        if ok and action != "fast_forward" and wait_seconds > 0:
             self._sleep_fn(0.35)
-        world = self.observe_world(compact=True, wait_seconds=wait_seconds if ok else 0.0)
-        return {"ok": ok, "action": action, "world": world}
+        initial_wait = (
+            min(wait_seconds, 1.0) if action == "fast_forward" else (wait_seconds if ok else 0.0)
+        )
+        world = self.observe_world(compact=True, wait_seconds=max(0.0, initial_wait))
+
+        ff_limit = int(fast_forward_max_tiles or 0)
+        if action == "fast_forward" and ff_limit <= 0:
+            ff_limit = 10
+
+        fast_forwarded: List[Dict[str, Any]] = []
+        ff_stop_reason: Optional[str] = None
+        seen_seqs: set[int] = set()
+
+        if ok and ff_limit > 0:
+            map_exec_fn = getattr(self._adapter, "execute_map_selection", None)
+            while len(fast_forwarded) < ff_limit:
+                if world.get("hud_paused"):
+                    ff_stop_reason = "hud_paused"
+                    break
+                if world.get("user_messages"):
+                    ff_stop_reason = "user_messages"
+                    break
+                if world.get("phase") != "quest_map":
+                    ff_stop_reason = str(world.get("phase") or "stopped")
+                    break
+                ms = world.get("map") if isinstance(world.get("map"), dict) else {}
+                selectable = list(ms.get("selectable") or [])
+                if len(selectable) != 1:
+                    ff_stop_reason = "fork_or_non_single_path"
+                    break
+                tile_seq = int(ms.get("seq", 0))
+                if tile_seq > 0 and tile_seq in seen_seqs:
+                    ff_stop_reason = "same_seq_stall"
+                    break
+                seen_seqs.add(tile_seq)
+                only_opt = selectable[0]
+                bt = int(only_opt.get("branch_type", 0))
+                if not callable(map_exec_fn) or not bool(map_exec_fn(tile_seq, bt)):
+                    ff_stop_reason = "execute_failed"
+                    break
+                fast_forwarded.append(
+                    {
+                        "seq": tile_seq,
+                        "branch_type": bt,
+                        "label": str(only_opt.get("label") or only_opt.get("desc") or ""),
+                    }
+                )
+                if wait_seconds > 0:
+                    self._sleep_fn(0.35)
+                world = self.observe_world(
+                    compact=True,
+                    wait_seconds=min(wait_seconds, 2.5) if wait_seconds > 0 else 0.0,
+                )
+
+        result: Dict[str, Any] = {"ok": ok, "action": action, "world": world}
+        if speech_sync is not None:
+            result["speech_sync"] = speech_sync
+        if action == "fast_forward" or int(fast_forward_max_tiles or 0) > 0:
+            result["fast_forwarded"] = fast_forwarded
+            result["fast_forward_count"] = len(fast_forwarded)
+            if ff_stop_reason is not None:
+                result["fast_forward_stop_reason"] = ff_stop_reason
+        return result
 
     def execute_action(
         self,
@@ -674,11 +863,14 @@ class BattleSessionService:
         steps: List[Dict[str, Any]],
         reasoning: str = "",
         compact: bool = True,
+        wait_for_speech: str = "started",
+        speech_timeout: float = 5.0,
     ) -> Dict[str, Any]:
         """Execute an ordered sequence of actions for the current turn with per-step live re-validation.
 
-        Stops early cleanly if the battle ends, the turn advances, or a later step becomes illegal,
-        returning the executed trace and the latest self-contained BattleState.
+        When `reasoning` is provided and the desktop pet HUD is online, announces commentary first
+        and waits according to `wait_for_speech` ('started'/'finished'/'none') before acting.
+        Waits cleanly across transient `animating` enemy-turn frames instead of misreporting battle end.
         """
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
@@ -690,13 +882,68 @@ class BattleSessionService:
         executed_trace: List[Dict[str, Any]] = []
         stopped_reason: Optional[str] = None
         initial_turn: Optional[int] = None
+        speech_sync: Optional[Dict[str, Any]] = None
+        announced_before = False
+
+        if self._hud_bridge is not None and reasoning.strip():
+            turn_hint = getattr(self._prev_raw_state, "turn", None)
+            title = f"T{turn_hint} 连招" if turn_hint else "战况连招"
+            post_res = self._hud_bridge.post_message(
+                reasoning.strip(),
+                kind="commentary",
+                title=title,
+            )
+            announced_before = True
+            msg_id = int((post_res.get("message") or {}).get("id", 0))
+            if msg_id > 0:
+                speech_sync = self._hud_bridge.wait_for_speech(
+                    msg_id,
+                    mode=wait_for_speech,
+                    timeout=float(speech_timeout),
+                )
+                if speech_sync.get("reason") in ("paused", "user_interrupted"):
+                    obs_int = self.observe_battle(compact=compact)
+                    reason_text = (
+                        "HUD paused during speech sync; aborted turn plan before executing."
+                        if speech_sync.get("reason") == "paused"
+                        else "User interrupted during speech sync; aborted turn plan before executing."
+                    )
+                    int_payload: Dict[str, Any] = {
+                        "ok": True,
+                        "interrupted": True,
+                        "plan_reasoning": reasoning,
+                        "steps_requested": len(trimmed_steps),
+                        "steps_executed": 0,
+                        "trace": [],
+                        "stopped_reason": reason_text,
+                        "speech_sync": speech_sync,
+                        "observation": obs_int,
+                    }
+                    int_payload = self._attach_hud_inbox(int_payload)
+                    obs_msgs = obs_int.get("user_messages") or (
+                        (obs_int.get("world") or {}).get("user_messages")
+                        if isinstance(obs_int.get("world"), dict)
+                        else None
+                    )
+                    if obs_msgs and "user_messages" not in int_payload:
+                        int_payload["user_messages"] = obs_msgs
+                    if obs_int.get("hud_paused") or (
+                        isinstance(obs_int.get("world"), dict) and obs_int["world"].get("hud_paused")
+                    ):
+                        int_payload["hud_paused"] = True
+                    return int_payload
 
         self._plans_executed += 1
+        settled_after_exit = False
 
         for idx, raw_step in enumerate(trimmed_steps):
             if not self._adapter.is_in_battle():
-                stopped_reason = "Battle ended during turn plan."
-                break
+                if executed_trace:
+                    self._wait_until_post_step_settled(max_wait_seconds=10.0)
+                if not self._adapter.is_in_battle():
+                    settled_after_exit = True
+                    stopped_reason = "Battle ended during turn plan."
+                    break
 
             try:
                 cmd = ActionCommand(
@@ -725,8 +972,11 @@ class BattleSessionService:
 
             executed_trace.append(step_res)
 
+        if executed_trace and not settled_after_exit and not self._adapter.is_in_battle():
+            self._wait_until_post_step_settled(max_wait_seconds=10.0)
+
         obs = self.observe_battle(compact=compact)
-        if self._hud_bridge is not None and executed_trace:
+        if self._hud_bridge is not None and executed_trace and not announced_before:
             chain = " → ".join(str(t.get("action_name", t.get("action_id", ""))) for t in executed_trace)
             body = reasoning.strip() if reasoning.strip() else chain
             self._hud_bridge.post_message(
@@ -734,7 +984,7 @@ class BattleSessionService:
                 kind="commentary",
                 title=f"T{initial_turn or '?'} 连招 · {chain}",
             )
-        return self._attach_hud_inbox({
+        payload: Dict[str, Any] = {
             "ok": len(executed_trace) > 0,
             "plan_reasoning": reasoning,
             "steps_requested": len(trimmed_steps),
@@ -742,7 +992,10 @@ class BattleSessionService:
             "trace": executed_trace,
             "stopped_reason": stopped_reason,
             "observation": obs,
-        })
+        }
+        if speech_sync is not None:
+            payload["speech_sync"] = speech_sync
+        return self._attach_hud_inbox(payload)
 
     def get_session_summary(self) -> Dict[str, Any]:
         """Return a concise summary ideal for a short-lived battle subagent to hand back to the main chat."""

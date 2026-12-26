@@ -21,8 +21,13 @@ if TYPE_CHECKING:
     from core.engine import BattleEngine
 
 _COLOR_TAG_RE = re.compile(r"\{[0-9,\s]*\}")
+_R10_LB_LEFT = r"[\u3000-\u9fff\uff00-\uffef\u2013\u2014\u2018-\u201d\u2026\u00b7\)\]\}\%>!~0-9]"
+_R10_LB_RIGHT = (
+    r"(?:\u3000|[ \t\u3000]*[\u4e00-\u9fff\u3001-\u303f\uff00-\uffef"
+    r"\u2013\u2014\u2018-\u201d\u2026▼◆★●■【\[])"
+)
 _R10_LINEBREAK_RE = re.compile(
-    r"(?<=[\u3000-\u9fff\uff00-\uffef\)%>0-9])r(?=[\u3000\u4e00-\u9fff\u3001-\u303f▼◆★●■【\[])"
+    rf"(?:(?<={_R10_LB_LEFT})|(?<=[A-Z]{{2}}))r(?={_R10_LB_RIGHT})"
 )
 _SKILL_ID_RE = re.compile(r"^p(\d+)_s(\d+)$")
 _SWAP_ID_RE = re.compile(r"^swap_p(\d+)_(.+)$")

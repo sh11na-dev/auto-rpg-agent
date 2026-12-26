@@ -21,14 +21,16 @@ from typing import Any, Dict, List, Optional
 
 from core.mcp_service import BattleSessionService, create_default_service
 
-MCP_INSTRUCTIONS = """You are connected to AutoRPG-Agent via MCP to play a single-player turn-based RPG battle strictly within the game rules.
+MCP_INSTRUCTIONS = """You are connected to AutoRPG-Agent via MCP to play a single-player turn-based RPG battle and dungeon progression strictly within the game rules.
 
-Recommended low-context workflow (ideal for a short-lived battle subagent):
+Recommended low-context & Speak-Then-Act workflow:
 1. If no game is attached yet, call `attach_game(adapter=...)`.
-2. Call `observe_battle()` to receive the self-contained compact BattleState JSON, `game_rules`, and `supports_turn_plan`.
-3. If `supports_turn_plan` is true (e.g. Rance 10 / mock_rpg), prefer `execute_turn_plan(steps=[...])` to run your entire player-turn combo in ONE tool call; otherwise call `execute_action(action_id=..., target_id=...)`.
-4. Both execution tools automatically validate your actions and return the updated `observation` immediately—no need to call `observe_battle()` separately between steps.
-5. As soon as `in_battle` becomes false, call `get_session_summary()` and report the concise result back to the user/parent agent.
+2. Call `observe_world()` (or `observe_battle()` during combat) to inspect the current phase and state.
+3. During combat (`supports_turn_plan=True`), prefer `execute_turn_plan(steps=[...], reasoning="...", wait_for_speech="started")` so your spoken commentary begins before the combo executes, and enemy-turn `animating` frames settle cleanly into the next turn or post-battle screen.
+4. Outside combat, combine announce -> wait for speech -> act -> auto-advance straight tiles in ONE call via `advance_world(action=..., say="...", wait_for_speech="finished", fast_forward_max_tiles=10)` (or `action="fast_forward"`).
+5. Confirm-Before-Act (ONLY for map forks): whenever hitting a map fork (`quest_map_fork`), call `post_hud_message(...)` stating your proposed route and a concise reason in natural language, and pass `fork_options` with `recommended: true` (and optional brief `reason`) on the proposed route so the player can confirm by clicking or saying "好的"/"听你的"/"选2".
+6. Treasure chests (`card_select`, including rare/event chests): do NOT pause for a confirmation popup; pick the best card directly via `advance_world(action="pick_card", ..., say="...", fast_forward_max_tiles=10)` while briefly announcing which card you picked and why (`recommended_policy="auto_pick_best"`).
+7. As soon as a battle or quest segment completes, call `get_session_summary()` if reporting back to a parent chat.
 """
 
 
@@ -114,7 +116,10 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         description=(
             "Execute an ordered multi-step combo list for the CURRENT player turn in a single call "
             "(ideal when supports_turn_plan=True). Each step is re-validated against live state before "
-            "execution; stops cleanly if the battle ends, turn advances, or a step becomes illegal. "
+            "execution; waits across transient `animating` enemy-turn frames and stops cleanly when the "
+            "battle ends, turn advances, or a step becomes illegal. If `reasoning` is provided and the "
+            "desktop pet HUD is online, announces commentary first and waits per `wait_for_speech` "
+            "('started' | 'finished' | 'none') before executing. "
             "Each item in `steps` is an object: {\"action_id\": \"...\", \"target_id\": null or \"...\", \"reasoning\": \"...\"}."
         ),
     )
@@ -122,15 +127,23 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         steps: List[Dict[str, Any]],
         reasoning: str = "",
         compact: bool = True,
+        wait_for_speech: str = "started",
+        speech_timeout: float = 5.0,
     ) -> Dict[str, Any]:
-        return svc.execute_turn_plan(steps=steps, reasoning=reasoning, compact=compact)
+        return svc.execute_turn_plan(
+            steps=steps,
+            reasoning=reasoning,
+            compact=compact,
+            wait_for_speech=wait_for_speech,
+            speech_timeout=speech_timeout,
+        )
 
     @server.tool(
         name="observe_world",
         description=(
             "Observe the current live game phase across battle, pre-battle briefing (battle_info), "
-            "treasure card selection (card_select), quest map routes (quest_map / quest_map_fork), "
-            "and battle result (overkill/treasure feedback)."
+            "treasure card selection (card_select, auto-annotated with `is_rare_or_event_chest` and "
+            "`recommended_policy`), quest map routes (quest_map / quest_map_fork), and battle result."
         ),
     )
     def observe_world(
@@ -142,10 +155,12 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
     @server.tool(
         name="advance_world",
         description=(
-            "Execute a non-battle dungeon action: 'start_battle' (with optional party_ops), "
-            "'advance_map' (with branch_type for single-path or user-chosen fork), "
-            "'pick_card' (with pick_index), 'apply_party_ops' ([[1, bonus_idx, '1'|'0'], [2, slot_idx, card_id]]), "
-            "or 'set_auto_result'."
+            "Execute a non-battle dungeon action in ONE atomic call: optional HUD voice announcement "
+            "(`say`, `say_kind`) -> wait for speech (`wait_for_speech`: 'finished' | 'started' | 'none') "
+            "-> execute action ('start_battle', 'advance_map', 'pick_card', 'apply_party_ops', "
+            "'set_auto_result', or 'fast_forward') -> optionally auto-advance consecutive single-path "
+            "`quest_map` tiles (`fast_forward_max_tiles > 0`), stopping immediately on any fork, battle, "
+            "card_select, pause, or incoming user message."
         ),
     )
     def advance_world(
@@ -157,6 +172,11 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         auto_result: Optional[bool] = None,
         auto_skip_summary: Optional[bool] = None,
         wait_seconds: float = 4.0,
+        say: str = "",
+        say_kind: str = "status",
+        wait_for_speech: str = "finished",
+        speech_timeout: float = 6.0,
+        fast_forward_max_tiles: int = 0,
     ) -> Dict[str, Any]:
         return svc.advance_world(
             action=action,
@@ -167,13 +187,23 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             auto_result=auto_result,
             auto_skip_summary=auto_skip_summary,
             wait_seconds=wait_seconds,
+            say=say,
+            say_kind=say_kind,
+            wait_for_speech=wait_for_speech,
+            speech_timeout=speech_timeout,
+            fast_forward_max_tiles=fast_forward_max_tiles,
         )
 
     @server.tool(
         name="post_hud_message",
         description=(
-            "Push live play-by-play commentary, post-battle reflection, or clickable fork choices "
-            "into the standalone translucent MCP Overlay HUD window (`python -m core.mcp_overlay_ui`)."
+            "Push live commentary, post-battle reflection, or confirm-before-act route proposals into the "
+            "Desktop Pet Overlay HUD. On map forks (`quest_map_fork`), state your proposed route and brief "
+            "reason naturally in `text` (instead of reading a bare option list), and pass `fork_options` "
+            "marking the proposed route with `recommended: true` and optional concise `reason` so the "
+            "player can confirm by clicking or saying '好的'/'听你的'. (Treasure chests `card_select` do "
+            "not require confirmation popups—pick the best card directly and explain briefly via `say`.) "
+            "Set `wait_for_speech` ('none' | 'started' | 'finished') to synchronize with TTS playback."
         ),
     )
     def post_hud_message(
@@ -181,8 +211,17 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         kind: str = "commentary",
         title: str = "",
         fork_options: Optional[List[Dict[str, Any]]] = None,
+        wait_for_speech: str = "none",
+        speech_timeout: float = 6.0,
     ) -> Dict[str, Any]:
-        return svc.post_hud_message(text=text, kind=kind, title=title, fork_options=fork_options)
+        return svc.post_hud_message(
+            text=text,
+            kind=kind,
+            title=title,
+            fork_options=fork_options,
+            wait_for_speech=wait_for_speech,
+            speech_timeout=speech_timeout,
+        )
 
     @server.tool(
         name="poll_hud_messages",

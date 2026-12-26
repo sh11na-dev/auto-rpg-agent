@@ -20,15 +20,299 @@ import math
 import platform
 import sys
 import threading
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from core.config import AppConfig, VoiceConfig, load_config
 from core.mcp_hud_bridge import MCPHudBridge
-from core.voice import SenseVoiceSTT, VoiceSynthesizer, match_spoken_fork_choice
+from core.voice import (
+    SenseVoiceSTT,
+    VoiceSynthesizer,
+    is_meaningful_transcript,
+    match_spoken_fork_choice,
+)
 from core.window_utils import BorderlessWindowController, DEFAULT_TITLE_HINTS, raise_window_topmost
 
 DEFAULT_SKIN_DIR = Path(__file__).resolve().parent.parent / "assets" / "pet_gemini"
+
+
+def format_choice_button_label(idx: int, opt: Dict[str, Any]) -> str:
+    """Format a concise confirm-before-act choice button label with clean `(推荐)` tag."""
+    lbl = str(opt.get("label") or f"选项 {idx + 1}").strip()
+    suffix = " (推荐)" if opt.get("recommended") is True else ""
+    return f"{idx + 1}. {lbl}{suffix}"
+
+
+class AudioPlaybackQueue:
+    """Sequential audio playback controller that syncs TTS start/finish progress to MCPHudBridge."""
+
+    def __init__(
+        self,
+        bridge: MCPHudBridge,
+        *,
+        play_fn: Callable[[Path], None],
+        stop_fn: Callable[[], None],
+    ) -> None:
+        self._bridge = bridge
+        self._play_fn = play_fn
+        self._stop_fn = stop_fn
+        self._queue: Deque[Tuple[Path, str, int, bool]] = deque()
+        self._current: Optional[Tuple[Path, str, int, bool]] = None
+        self._playing: bool = False
+        self._play_token: int = 0
+        self._active_token: Optional[int] = None
+        self._started_msg_ids: set[int] = set()
+        self._failed_tail_msg_ids: set[int] = set()
+        self._deferred_skipped_ids: set[int] = set()
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing
+
+    @property
+    def active_token(self) -> Optional[int]:
+        return self._active_token
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._queue)
+
+    def _min_unfinished_msg_id(self) -> Optional[int]:
+        ids: List[int] = []
+        if self._current is not None and self._current[2] > 0:
+            ids.append(self._current[2])
+        for item in self._queue:
+            if item[2] > 0:
+                ids.append(item[2])
+        return min(ids) if ids else None
+
+    def _flush_deferred_skipped(self) -> Optional[int]:
+        if not self._deferred_skipped_ids:
+            return None
+        min_active = self._min_unfinished_msg_id()
+        eligible = [
+            sid for sid in self._deferred_skipped_ids if min_active is None or sid < min_active
+        ]
+        if not eligible:
+            return None
+        for sid in eligible:
+            self._deferred_skipped_ids.discard(sid)
+        return max(eligible)
+
+    def enqueue(self, audio_path: Path, backend: str, msg_id: int, is_last_chunk: bool) -> bool:
+        self._queue.append((Path(audio_path), str(backend), int(msg_id), bool(is_last_chunk)))
+        if not self._playing:
+            return self._play_next()
+        return True
+
+    def _play_next(self) -> bool:
+        if not self._queue:
+            self._current = None
+            self._playing = False
+            self._active_token = None
+            return False
+        item = self._queue.popleft()
+        path, _backend, msg_id, _is_last = item
+        self._current = item
+        self._playing = True
+        self._play_token += 1
+        self._active_token = self._play_token
+        if msg_id > 0:
+            is_first_for_msg = msg_id not in self._started_msg_ids
+            self._started_msg_ids.add(msg_id)
+            if len(self._started_msg_ids) > 128:
+                self._started_msg_ids.clear()
+                self._started_msg_ids.add(msg_id)
+            self._bridge.report_tts_state(
+                speaking=True,
+                current_msg_id=msg_id,
+                last_started_msg_id=msg_id if is_first_for_msg else None,
+            )
+        else:
+            self._bridge.report_tts_state(speaking=True)
+        self._play_fn(path)
+        return True
+
+    def on_media_finished(
+        self,
+        *,
+        token: Optional[int] = None,
+        source_path: Optional[str | Path] = None,
+    ) -> None:
+        """Advance to the next queued audio chunk and update TTS completion state.
+
+        Guards against duplicate signals (e.g. InvalidMedia + errorOccurred for the same broken item)
+        via monotonic `token` and optional `source_path` verification.
+        """
+        if not self._playing or self._current is None:
+            return
+        if token is not None and token != self._active_token:
+            return
+        if source_path is not None and Path(source_path) != self._current[0]:
+            return
+
+        curr = self._current
+        self._current = None
+        self._playing = False
+        self._active_token = None
+        has_more = bool(self._queue)
+        _path, _backend, msg_id, is_last_chunk = curr
+        more_for_same_msg = msg_id > 0 and any(item[2] == msg_id for item in self._queue)
+        finished_due_to_tail_skip = (
+            msg_id > 0 and msg_id in self._failed_tail_msg_ids and not more_for_same_msg
+        )
+        if is_last_chunk or finished_due_to_tail_skip:
+            self._failed_tail_msg_ids.discard(msg_id)
+            flushed_skip_id = self._flush_deferred_skipped()
+            finished_id: Optional[int] = msg_id if msg_id > 0 else None
+            if flushed_skip_id is not None:
+                finished_id = max(finished_id or 0, flushed_skip_id)
+            self._bridge.report_tts_state(
+                speaking=has_more,
+                current_msg_id=0 if not has_more else msg_id,
+                last_finished_msg_id=finished_id,
+            )
+        elif not has_more:
+            flushed_skip_id = self._flush_deferred_skipped()
+            self._bridge.report_tts_state(
+                speaking=False,
+                current_msg_id=0,
+                last_finished_msg_id=flushed_skip_id,
+            )
+        if has_more:
+            self._play_next()
+
+    def mark_skipped(self, msg_id: int) -> None:
+        """Mark a muted/empty/failed message as finished without prematurely completing earlier messages."""
+        mid = int(msg_id or 0)
+        if mid <= 0:
+            return
+        if (self._current is not None and self._current[2] == mid) or any(
+            item[2] == mid for item in self._queue
+        ):
+            self._failed_tail_msg_ids.add(mid)
+            return
+        min_active = self._min_unfinished_msg_id()
+        if min_active is not None and mid > min_active:
+            self._deferred_skipped_ids.add(mid)
+            return
+        self._bridge.report_tts_state(
+            speaking=self._playing,
+            last_finished_msg_id=mid,
+        )
+
+    def interrupt(self, *, up_to_msg_id: int = 0) -> None:
+        """Clear queued chunks, stop active playback, and unblock any waiting server call."""
+        max_id = int(up_to_msg_id or 0)
+        if self._current is not None:
+            max_id = max(max_id, self._current[2])
+        for item in self._queue:
+            max_id = max(max_id, item[2])
+        if self._deferred_skipped_ids:
+            max_id = max(max_id, max(self._deferred_skipped_ids))
+        self._queue.clear()
+        self._failed_tail_msg_ids.clear()
+        self._deferred_skipped_ids.clear()
+        self._current = None
+        self._playing = False
+        self._active_token = None
+        self._stop_fn()
+        self._bridge.report_tts_state(
+            speaking=False,
+            current_msg_id=0,
+            last_finished_msg_id=max_id if max_id > 0 else None,
+        )
+
+
+class GameWindowWatchdog:
+    """Tracks target game window liveness to auto-clear stale interactive HUD state on game exit."""
+
+    def __init__(
+        self,
+        find_window_fn: Callable[[], Tuple[Optional[int], str]],
+        *,
+        startup_cleanup_enabled: bool = True,
+        miss_threshold: int = 2,
+    ) -> None:
+        self._find_window_fn = find_window_fn
+        self.startup_cleanup_enabled = bool(startup_cleanup_enabled)
+        self.miss_threshold = max(1, int(miss_threshold))
+        self._ever_seen = False
+        self._alive = False
+        self._miss_count = 0
+        self._startup_checked = False
+
+    def check(self) -> str:
+        """Poll game window state.
+
+        Returns:
+          - 'alive': game window currently exists
+          - 'startup_absent': first startup check found no game (only when startup_cleanup_enabled=True)
+          - 'lost': game window was alive and disappeared for `miss_threshold` consecutive checks
+          - 'missing_pending': game disappeared < miss_threshold times
+          - 'absent': game remains absent (no repeat cleanup needed)
+        """
+        hwnd, _title = self._find_window_fn()
+        if hwnd:
+            self._ever_seen = True
+            self._alive = True
+            self._miss_count = 0
+            self._startup_checked = True
+            return "alive"
+
+        if not self._startup_checked:
+            self._startup_checked = True
+            if self.startup_cleanup_enabled:
+                return "startup_absent"
+            return "absent"
+
+        if self._alive:
+            self._miss_count += 1
+            if self._miss_count >= self.miss_threshold:
+                self._alive = False
+                return "lost"
+            return "missing_pending"
+        return "absent"
+
+
+def handle_stt_transcript(
+    text: str,
+    *,
+    bridge: MCPHudBridge,
+    has_active_fork: bool,
+    fork_options: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Filter noise/punctuation transcripts and route valid speech to fork/card choice or directive."""
+    clean = (text or "").strip()
+    if not is_meaningful_transcript(clean):
+        return {"accepted": False, "reason": "noise_or_punctuation"}
+
+    if has_active_fork and fork_options:
+        matched = match_spoken_fork_choice(clean, fork_options)
+        if matched is not None:
+            lbl = str(matched.get("label") or clean)
+            opt_kind = str(matched.get("kind") or "").strip().lower()
+            if opt_kind == "card_select":
+                pick_idx = int(matched.get("pick_index", matched.get("index", 0)))
+                bt = int(matched.get("branch_type", pick_idx))
+                bridge.send_user_message(
+                    f"语音选卡：{lbl}（原话：{clean}）",
+                    kind="card_choice",
+                    branch_type=bt,
+                    pick_index=pick_idx,
+                )
+                return {"accepted": True, "kind": "card_choice", "matched": matched}
+            bt = int(matched.get("branch_type", 0))
+            bridge.send_user_message(
+                f"语音选路：{lbl}（原话：{clean}）",
+                kind="fork_choice",
+                branch_type=bt,
+            )
+            return {"accepted": True, "kind": "fork_choice", "matched": matched}
+
+    bridge.send_user_message(clean, kind="directive")
+    return {"accepted": True, "kind": "directive", "text": clean}
 
 
 def choose_pet_mood(phase: str, latest_msg: Optional[Dict[str, Any]] = None) -> str:
@@ -81,7 +365,9 @@ def run_pet_overlay(
 
     bridge = MCPHudBridge(Path(bridge_dir))
     resolved_skin = Path(skin_dir) if skin_dir else DEFAULT_SKIN_DIR
+    explicit_hints = bool(title_hints)
     hints = tuple(title_hints) if title_hints else DEFAULT_TITLE_HINTS
+    startup_cleanup_enabled = explicit_hints or bool(start_borderless)
     vcfg = voice_config or VoiceConfig()
 
     class _PetAvatarWidget(QLabel):
@@ -218,7 +504,8 @@ def run_pet_overlay(
 
         BUBBLE_W = 316
 
-        _sig_audio_ready = Signal(str, str)
+        _sig_audio_ready = Signal(str, str, int, bool)
+        _sig_tts_skipped = Signal(int, str)
         _sig_voice_status = Signal(str)
         _sig_stt_result = Signal(str)
         _sig_ptt_start = Signal()
@@ -235,6 +522,11 @@ def run_pet_overlay(
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
 
             self._window_ctl = BorderlessWindowController(title_hints=hints)
+            self._watchdog = GameWindowWatchdog(
+                find_window_fn=self._window_ctl.find_window,
+                startup_cleanup_enabled=startup_cleanup_enabled,
+                miss_threshold=2,
+            )
             self._auto_borderless = bool(start_borderless)
             self._auto_borderless_hwnd: Optional[int] = None
             self._paused = bridge.is_paused()
@@ -272,11 +564,30 @@ def run_pet_overlay(
             self._audio_out.setVolume(float(vcfg.tts_volume))
             self._media_player = QMediaPlayer(self)
             self._media_player.setAudioOutput(self._audio_out)
+            self._media_player.mediaStatusChanged.connect(self._on_media_status_changed)
+            if hasattr(self._media_player, "errorOccurred"):
+                self._media_player.errorOccurred.connect(self._on_media_error)
+
+            self._audio_queue = AudioPlaybackQueue(
+                bridge,
+                play_fn=self._play_audio_file,
+                stop_fn=self._stop_media_player_only,
+            )
+            bridge.report_tts_state(
+                speaking=False,
+                current_msg_id=0,
+                last_started_msg_id=self._last_msg_id,
+                last_finished_msg_id=self._last_msg_id,
+                reset=True,
+            )
 
             self._tts = VoiceSynthesizer(
                 config=vcfg,
-                on_audio_ready=lambda p, backend: self._sig_audio_ready.emit(str(p), backend),
+                on_audio_ready=lambda p, backend, mid, is_last: self._sig_audio_ready.emit(
+                    str(p), backend, int(mid), bool(is_last)
+                ),
                 on_status=lambda msg: self._sig_voice_status.emit(msg),
+                on_msg_skipped=lambda mid, reason: self._sig_tts_skipped.emit(int(mid), str(reason)),
             )
             self._stt = SenseVoiceSTT(
                 model_dir=vcfg.stt_model_dir,
@@ -285,6 +596,7 @@ def run_pet_overlay(
             )
 
             self._sig_audio_ready.connect(self._on_audio_ready)
+            self._sig_tts_skipped.connect(self._on_tts_skipped)
             self._sig_voice_status.connect(self._on_voice_status)
             self._sig_stt_result.connect(self._on_stt_result)
             self._sig_ptt_start.connect(self._start_ptt_recording)
@@ -351,18 +663,38 @@ def run_pet_overlay(
                     font-family: "Microsoft YaHei UI";
                     font-size: 12px;
                 }
-                QPushButton.ForkBtn {
-                    background-color: rgba(104, 120, 232, 70);
+                QPushButton[class="ForkBtn"] {
+                    background-color: rgba(104, 120, 232, 65);
                     color: #f4f7ff;
-                    border: 1px solid rgba(181, 108, 240, 160);
+                    border: 1px solid rgba(160, 148, 240, 145);
                     border-radius: 8px;
-                    padding: 6px 10px;
+                    padding: 5px 10px;
                     text-align: left;
                     font-family: "Microsoft YaHei UI";
                     font-size: 12px;
                 }
-                QPushButton.ForkBtn:hover {
-                    background-color: rgba(181, 108, 240, 130);
+                QPushButton[class="ForkBtn"]:hover {
+                    background-color: rgba(155, 130, 242, 120);
+                }
+                QPushButton[class="ForkBtnRec"] {
+                    background-color: rgba(120, 134, 242, 112);
+                    color: #ffffff;
+                    border: 1px solid rgba(186, 174, 255, 225);
+                    border-radius: 8px;
+                    padding: 5px 10px;
+                    text-align: left;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 12px;
+                    font-weight: bold;
+                }
+                QPushButton[class="ForkBtnRec"]:hover {
+                    background-color: rgba(146, 138, 248, 155);
+                }
+                QLabel[class="ForkReason"] {
+                    color: #b5c4e2;
+                    font-family: "Microsoft YaHei UI";
+                    font-size: 10px;
+                    padding: 0px 4px 2px 10px;
                 }
                 QLineEdit#DirectiveInput {
                     background-color: rgba(11, 14, 26, 235);
@@ -694,6 +1026,16 @@ def run_pet_overlay(
             self._avatar.set_mood("happy", hop=True)
             self._on_poll()
 
+        def _on_click_card(self, label: str, pick_index: int, branch_type: int) -> None:
+            bridge.send_user_message(
+                f"选卡：{label}",
+                kind="card_choice",
+                branch_type=branch_type,
+                pick_index=pick_index,
+            )
+            self._avatar.set_mood("happy", hop=True)
+            self._on_poll()
+
         def _try_apply_borderless(self, *, silent: bool = False) -> None:
             res = self._window_ctl.enable()
             if res.get("ok"):
@@ -799,10 +1141,30 @@ def run_pet_overlay(
                     return dev
             return default_dev
 
-        def _stop_tts_playback(self) -> None:
-            self._tts.cancel_pending()
+        def _play_audio_file(self, path: Path) -> None:
+            self._media_player.setSource(QUrl.fromLocalFile(str(path)))
+            self._media_player.play()
+
+        def _stop_media_player_only(self) -> None:
             if self._media_player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
                 self._media_player.stop()
+
+        def _on_media_status_changed(self, status) -> None:
+            if status == QMediaPlayer.MediaStatus.EndOfMedia:
+                self._audio_queue.on_media_finished(token=self._audio_queue.active_token)
+            elif status == QMediaPlayer.MediaStatus.InvalidMedia:
+                tok = self._audio_queue.active_token
+                if tok is not None:
+                    QTimer.singleShot(0, lambda t=tok: self._audio_queue.on_media_finished(token=t))
+
+        def _on_media_error(self, *_args) -> None:
+            tok = self._audio_queue.active_token
+            if self._audio_queue.is_playing and tok is not None:
+                QTimer.singleShot(0, lambda t=tok: self._audio_queue.on_media_finished(token=t))
+
+        def _stop_tts_playback(self) -> None:
+            self._tts.interrupt()
+            self._audio_queue.interrupt(up_to_msg_id=self._last_msg_id)
 
         def _on_toggle_voice(self) -> None:
             self._voice_enabled = not self._voice_enabled
@@ -815,12 +1177,15 @@ def run_pet_overlay(
                 self._status_label.setText(f"语音已开启 · {self._tts.active_provider_label}")
                 self._tts.speak("语音播报开启啦！")
 
-        def _on_audio_ready(self, file_path: str, _backend: str) -> None:
+        def _on_audio_ready(self, file_path: str, backend: str, msg_id: int, is_last_chunk: bool) -> None:
             if not self._voice_enabled or self._ptt_active:
+                if is_last_chunk and msg_id > 0:
+                    self._audio_queue.mark_skipped(msg_id)
                 return
-            self._media_player.stop()
-            self._media_player.setSource(QUrl.fromLocalFile(file_path))
-            self._media_player.play()
+            self._audio_queue.enqueue(Path(file_path), backend, msg_id, is_last_chunk)
+
+        def _on_tts_skipped(self, msg_id: int, _reason: str) -> None:
+            self._audio_queue.mark_skipped(msg_id)
 
         def _on_voice_status(self, msg: str) -> None:
             self._status_label.setText(msg)
@@ -894,30 +1259,27 @@ def run_pet_overlay(
             threading.Thread(target=_worker, name="autorpg-stt", daemon=True).start()
 
         def _on_stt_result(self, text: str) -> None:
-            clean = (text or "").strip()
-            if not clean:
-                self._status_label.setText("没有听清，可以再按住说一次")
+            res = handle_stt_transcript(
+                text,
+                bridge=bridge,
+                has_active_fork=self._has_active_fork,
+                fork_options=self._current_fork_options,
+            )
+            if not res.get("accepted"):
+                self._status_label.setText("未检测到有效语音，已忽略")
                 self._avatar.set_mood("idle")
                 self._show_bubble(auto_hide=True)
                 return
 
-            # If a map fork is active and user spoke a route choice ("走左边" / "选一" / "走2"), trigger fork_choice!
-            if self._has_active_fork and self._current_fork_options:
-                matched = match_spoken_fork_choice(clean, self._current_fork_options)
-                if matched is not None:
-                    lbl = str(matched.get("label") or clean)
-                    bt = int(matched.get("branch_type", 0))
-                    bridge.send_user_message(f"语音选路：{lbl}（原话：{clean}）", kind="fork_choice", branch_type=bt)
-                    self._avatar.set_mood("happy", hop=True)
-                    self._on_poll()
-                    return
-
-            bridge.send_user_message(clean, kind="directive")
             self._avatar.set_mood("happy", hop=True)
             self._on_poll()
 
         def _render_fork_buttons(self, options: List[Dict[str, Any]]) -> None:
-            key = "|".join(f"{o.get('branch_type')}:{o.get('label')}" for o in options)
+            key = "|".join(
+                f"{o.get('kind', '')}:{o.get('branch_type')}:{o.get('pick_index', o.get('index', ''))}:"
+                f"{o.get('label')}:{bool(o.get('recommended'))}:{o.get('reason', '')}"
+                for o in options
+            )
             if key == self._rendered_fork_key:
                 return
             self._rendered_fork_key = key
@@ -934,17 +1296,45 @@ def run_pet_overlay(
                 return
 
             for idx, opt in enumerate(options):
-                lbl = str(opt.get("label") or f"路线 {idx + 1}")
+                lbl = str(opt.get("label") or f"选项 {idx + 1}")
+                is_rec = opt.get("recommended") is True
+                reason = str(opt.get("reason") or "").strip()
+                opt_kind = str(opt.get("kind") or "").strip().lower()
                 bt = int(opt.get("branch_type", idx))
-                btn = QPushButton(f"{idx + 1}. {lbl}", self._fork_container)
-                btn.setProperty("class", "ForkBtn")
+                pick_idx = int(opt.get("pick_index", opt.get("index", idx)))
+
+                btn = QPushButton(format_choice_button_label(idx, opt), self._fork_container)
+                btn.setProperty("class", "ForkBtnRec" if is_rec else "ForkBtn")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                btn.clicked.connect(lambda _=False, l=lbl, b=bt: self._on_click_fork(l, b))
+                if opt_kind == "card_select":
+                    btn.clicked.connect(
+                        lambda _=False, l=lbl, p=pick_idx, b=bt: self._on_click_card(l, p, b)
+                    )
+                else:
+                    btn.clicked.connect(lambda _=False, l=lbl, b=bt: self._on_click_fork(l, b))
                 self._fork_layout.addWidget(btn)
+
+                if reason:
+                    reason_lbl = QLabel(reason, self._fork_container)
+                    reason_lbl.setProperty("class", "ForkReason")
+                    reason_lbl.setWordWrap(True)
+                    self._fork_layout.addWidget(reason_lbl)
 
             self._fork_container.show()
             self._avatar.set_mood("alert", hop=True)
             self._show_bubble(auto_hide=False)
+
+        def _handle_game_exit_cleanup(self) -> None:
+            """Clear stale interactive buttons and return pet to idle when target game is not running."""
+            bridge.clear_stale_interactive_state("游戏未运行 · 待机中")
+            self._render_fork_buttons([])
+            self._status_label.setText("游戏未运行 · 待机中")
+            self._avatar.set_mood("idle", hop=False)
+            if self._auto_borderless_hwnd is not None:
+                self._auto_borderless_hwnd = None
+                self._window_ctl._enabled = False
+                self._window_ctl._saved = None
+                self._btn_borderless.setText("无边框")
 
         def _raise_topmost(self) -> None:
             if platform.system() == "Windows":
@@ -954,6 +1344,16 @@ def run_pet_overlay(
                     pass
 
         def _on_poll(self) -> None:
+            # Periodic watchdog: clean up stale interactive state on startup absence or game exit
+            if self._poll_tick == 0 or (self._poll_tick % 8 == 0):
+                wd_state = self._watchdog.check()
+                if wd_state in ("startup_absent", "lost"):
+                    self._handle_game_exit_cleanup()
+
+            # Heartbeat so MCP server knows desktop pet is online for Speak-Then-Act sync
+            if self._poll_tick % 8 == 0:
+                bridge.report_tts_state(touch_alive=True)
+
             st = bridge.read_state()
             phase = str(st.get("phase") or "idle")
             status_line = str(st.get("status_line") or "").strip()
@@ -968,7 +1368,19 @@ def run_pet_overlay(
             if new_msgs:
                 for m in new_msgs:
                     self._history.append(m)
-                    self._last_msg_id = max(self._last_msg_id, int(m.get("id", 0)))
+                    mid = int(m.get("id", 0))
+                    self._last_msg_id = max(self._last_msg_id, mid)
+                    mkind = str(m.get("kind") or "")
+                    mtext = str(m.get("text") or "")
+                    # Queue fresh AI messages in order without interrupting active AI speech
+                    if mkind == "user":
+                        self._audio_queue.mark_skipped(mid)
+                    elif self._voice_enabled and not self._ptt_active:
+                        if not self._tts.speak(mtext, msg_id=mid, kind=mkind):
+                            self._audio_queue.mark_skipped(mid)
+                    else:
+                        self._audio_queue.mark_skipped(mid)
+
                 self._history = self._history[-30:]
                 if self._show_history:
                     self._render_history_text()
@@ -978,9 +1390,6 @@ def run_pet_overlay(
                 mood = choose_pet_mood(phase, latest)
                 self._avatar.set_mood(mood, hop=True)
                 self._show_bubble(auto_hide=(not self._has_active_fork))
-                # Speak fresh AI messages aloud (never echo back user's own directives)
-                if self._voice_enabled and str(latest.get("kind") or "") != "user" and not self._ptt_active:
-                    self._tts.speak(str(latest.get("text") or ""))
             elif not self._has_active_fork:
                 self._avatar.set_mood(choose_pet_mood(phase, None), hop=False)
 
@@ -999,6 +1408,13 @@ def run_pet_overlay(
 
         def closeEvent(self, event) -> None:
             self._stop_tts_playback()
+            bridge.report_tts_state(
+                speaking=False,
+                current_msg_id=0,
+                last_finished_msg_id=self._last_msg_id,
+                pet_alive_ts=0.0,
+                touch_alive=False,
+            )
             self._tts.close()
             for hook in self._kb_hooks:
                 try:

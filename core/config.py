@@ -97,6 +97,7 @@ class VoiceConfig(BaseModel):
     edge_tts_voice: str = "zh-CN-XiaoyiNeural"
     tts_volume: float = Field(default=0.85, ge=0.0, le=1.0)
     tts_max_chars: int = Field(default=90, ge=15, le=300)
+    tts_first_sentence_max_chars: int = Field(default=24, ge=8, le=60)
     stt_enabled: bool = True
     ptt_hotkey: str = "right ctrl"
     stt_model_dir: str = ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"

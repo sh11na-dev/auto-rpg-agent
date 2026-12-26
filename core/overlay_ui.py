@@ -16,7 +16,7 @@ import tkinter as tk
 from typing import Any, Callable, Dict, Optional
 
 from core.engine import BattleEngine
-from core.window_utils import BorderlessWindowController
+from core.window_utils import BorderlessWindowController, raise_window_topmost
 
 
 def format_overlay_feed_item(step: Dict[str, Any]) -> TupleHeaderAndBody:
@@ -140,28 +140,9 @@ class TacticalOverlayWindow:
             self._win32_hwnd = None
 
     def _raise_win32_topmost(self) -> None:
-        """Re-assert HWND_TOPMOST without activating/minimizing fullscreen games."""
-        if not self._win32_hwnd:
-            return
-        try:
-            import ctypes
-
-            HWND_TOPMOST = -1
-            SWP_NOMOVE = 0x0002
-            SWP_NOSIZE = 0x0001
-            SWP_NOACTIVATE = 0x0010
-            SWP_SHOWWINDOW = 0x0040
-            ctypes.windll.user32.SetWindowPos(
-                self._win32_hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        except Exception:
-            pass
+        """Re-assert HWND_TOPMOST (64-bit safe) without activating/minimizing fullscreen games."""
+        if self._win32_hwnd:
+            raise_window_topmost(self._win32_hwnd)
 
     def _build_ui(self) -> None:
         # Outer 1px border frame

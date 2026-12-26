@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core.mcp_hud_bridge import MCPHudBridge
-from core.window_utils import BorderlessWindowController, DEFAULT_TITLE_HINTS
+from core.window_utils import BorderlessWindowController, DEFAULT_TITLE_HINTS, raise_window_topmost
 
 
 class MCPOverlayHUD:
@@ -117,22 +117,8 @@ class MCPOverlayHUD:
             self._win32_hwnd = None
 
     def _raise_win32_topmost(self) -> None:
-        if not self._win32_hwnd:
-            return
-        try:
-            import ctypes
-
-            ctypes.windll.user32.SetWindowPos(
-                self._win32_hwnd,
-                -1,  # HWND_TOPMOST
-                0,
-                0,
-                0,
-                0,
-                0x0002 | 0x0001 | 0x0010 | 0x0040,
-            )
-        except Exception:
-            pass
+        if self._win32_hwnd:
+            raise_window_topmost(self._win32_hwnd)
 
     def _build_ui(self) -> None:
         self._outer = tk.Frame(self._outer_parent(), bg=self.BG, highlightthickness=1, highlightbackground=self.BORDER)
@@ -315,7 +301,9 @@ class MCPOverlayHUD:
             self._auto_borderless_hwnd = int(res.get("hwnd") or 0) or None
             self._borderless_btn.configure(text="还原窗口", bg="#1f4d3a")
             extra = "（已自动退出独占全屏）" if res.get("exited_exclusive_fullscreen") else ""
-            self._append_system_line(f"已切换无边框全屏{extra}：{res.get('title', '游戏窗口')}")
+            geom = res.get("geometry")
+            geom_s = f" [{geom[2]}×{geom[3]}]" if isinstance(geom, list) and len(geom) == 4 else ""
+            self._append_system_line(f"已切换无边框全屏{extra}：{res.get('title', '游戏窗口')}{geom_s}")
             self._raise_win32_topmost()
         elif not silent:
             self._append_system_line(f"无边框切换失败：{res.get('error', '未找到游戏窗口')}")

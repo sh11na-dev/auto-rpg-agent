@@ -15,7 +15,115 @@ import time
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 
-DEFAULT_TITLE_HINTS: Tuple[str, ...] = ("兰斯１０", "兰斯10", "Rance10", "Rance 10")
+DEFAULT_TITLE_HINTS: Tuple[str, ...] = ("兰斯１０", "兰斯10", "Rance10")
+_IGNORED_PROCESSES: Tuple[str, ...] = (
+    "antigravity.exe",
+    "code.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "explorer.exe",
+    "python.exe",
+    "pythonw.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "cmd.exe",
+)
+
+
+def _get_win32_user32():
+    """Return a WinDLL('user32') instance with 64-bit-safe HWND argtypes configured."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.IsZoomed.argtypes = [wintypes.HWND]
+    user32.IsZoomed.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = ctypes.c_long
+    user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+    user32.SetWindowLongW.restype = ctypes.c_long
+    user32.GetMenu.argtypes = [wintypes.HWND]
+    user32.GetMenu.restype = wintypes.HMENU
+    user32.SetMenu.argtypes = [wintypes.HWND, wintypes.HMENU]
+    user32.SetMenu.restype = wintypes.BOOL
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HMONITOR
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    return user32
+
+
+def _get_process_basename(user32: Any, hwnd: int) -> str:
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+        if not hproc:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            size = wintypes.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(size)):
+                full = buf.value.replace("/", "\\")
+                return full.rsplit("\\", 1)[-1].lower()
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        return ""
+    return ""
+
+
+def raise_window_topmost(hwnd: int) -> bool:
+    """Safely re-assert HWND_TOPMOST (64-bit safe) without activating/stealing focus."""
+    if not hwnd or platform.system() != "Windows":
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = _get_win32_user32()
+        return bool(
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd),
+                wintypes.HWND(-1),  # HWND_TOPMOST (64-bit safe!)
+                0,
+                0,
+                0,
+                0,
+                0x0002 | 0x0001 | 0x0010 | 0x0040,
+            )
+        )
+    except Exception:
+        return False
 
 
 @dataclass
@@ -56,23 +164,26 @@ class BorderlessWindowController:
         if not hints:
             return None, ""
 
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
         found: list[Tuple[int, str]] = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_cb(hwnd: int, _lparam: int) -> bool:
-            if not user32.IsWindowVisible(hwnd):
+            if not user32.IsWindowVisible(wintypes.HWND(hwnd)):
                 return True
-            length = user32.GetWindowTextLengthW(hwnd)
+            length = user32.GetWindowTextLengthW(wintypes.HWND(hwnd))
             if length <= 0:
                 return True
             buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
+            user32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
             title = buf.value.strip()
             low = title.lower()
             if title and any(h in low for h in hints):
-                # Ignore our own overlay / console windows
+                # Ignore our own overlay, IDEs, browsers, terminals, and Explorer windows
                 if "autorpg" in low:
+                    return True
+                proc_name = _get_process_basename(user32, hwnd)
+                if proc_name in _IGNORED_PROCESSES:
                     return True
                 found.append((int(hwnd), title))
                 return False
@@ -138,10 +249,10 @@ class BorderlessWindowController:
             self._leave_dpi_context(prev_dpi)
 
     def _enable_win32(self, ctypes: Any, wintypes: Any, title_hints: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-        user32 = ctypes.windll.user32
+        user32 = _get_win32_user32()
         hwnd: Optional[int] = None
         title = ""
-        if self._saved is not None and user32.IsWindow(self._saved.hwnd):
+        if self._saved is not None and user32.IsWindow(wintypes.HWND(self._saved.hwnd)):
             hwnd = self._saved.hwnd
             title = self._saved.title
         else:
@@ -156,6 +267,7 @@ class BorderlessWindowController:
                 "error": f"No visible game window matched hints: {list(title_hints or self.title_hints)}",
             }
 
+        h_win = wintypes.HWND(hwnd)
         GWL_STYLE = -16
         GWL_EXSTYLE = -20
         WS_POPUP = 0x80000000
@@ -171,14 +283,14 @@ class BorderlessWindowController:
         WS_EX_STATICEDGE = 0x00020000
         SW_RESTORE = 9
         MONITOR_DEFAULTTONEAREST = 2
-        HWND_NOTOPMOST = -2
+        HWND_NOTOPMOST = wintypes.HWND(-2)
         SWP_FRAMECHANGED = 0x0020
         SWP_SHOWWINDOW = 0x0040
         SWP_NOOWNERZORDER = 0x0200
 
         # Ensure window is not minimized/maximized before capturing rect/style
-        if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
-            user32.ShowWindow(hwnd, SW_RESTORE)
+        if user32.IsIconic(h_win) or user32.IsZoomed(h_win):
+            user32.ShowWindow(h_win, SW_RESTORE)
 
         class _MONITORINFO(ctypes.Structure):
             _fields_ = [
@@ -188,7 +300,7 @@ class BorderlessWindowController:
                 ("dwFlags", wintypes.DWORD),
             ]
 
-        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        hmon = user32.MonitorFromWindow(h_win, MONITOR_DEFAULTTONEAREST)
         mi = _MONITORINFO()
         mi.cbSize = ctypes.sizeof(_MONITORINFO)
         if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
@@ -206,9 +318,9 @@ class BorderlessWindowController:
         exited_exclusive = False
         if self._saved is None:
             pre_rect = wintypes.RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(pre_rect))
-            pre_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
-            pre_menu = int(user32.GetMenu(hwnd) or 0)
+            user32.GetWindowRect(h_win, ctypes.byref(pre_rect))
+            pre_style = int(user32.GetWindowLongW(h_win, GWL_STYLE))
+            pre_menu = int(user32.GetMenu(h_win) or 0)
             pre_w = int(pre_rect.right - pre_rect.left)
             pre_h = int(pre_rect.bottom - pre_rect.top)
             if (pre_style & WS_CAPTION) == 0 and pre_menu == 0 and pre_w >= mon_w and pre_h >= mon_h:
@@ -216,10 +328,10 @@ class BorderlessWindowController:
 
         if self._saved is None:
             rect = wintypes.RECT()
-            user32.GetWindowRect(hwnd, ctypes.byref(rect))
-            orig_style = int(user32.GetWindowLongW(hwnd, GWL_STYLE))
-            orig_ex = int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
-            orig_menu = int(user32.GetMenu(hwnd) or 0)
+            user32.GetWindowRect(h_win, ctypes.byref(rect))
+            orig_style = int(user32.GetWindowLongW(h_win, GWL_STYLE))
+            orig_ex = int(user32.GetWindowLongW(h_win, GWL_EXSTYLE))
+            orig_menu = int(user32.GetMenu(h_win) or 0)
             self._saved = _SavedWindowState(
                 hwnd=hwnd,
                 title=title,
@@ -236,31 +348,42 @@ class BorderlessWindowController:
 
         # Hide classic Win32 menu bar ("系统(S) / 帮助(H)") without destroying the handle
         if self._saved.hmenu:
-            user32.SetMenu(hwnd, 0)
-        user32.SetWindowLongW(hwnd, GWL_STYLE, ctypes.c_long(new_style).value)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(new_ex).value)
+            user32.SetMenu(h_win, wintypes.HMENU(0))
+        user32.SetWindowLongW(h_win, GWL_STYLE, ctypes.c_long(new_style).value)
+        user32.SetWindowLongW(h_win, GWL_EXSTYLE, ctypes.c_long(new_ex).value)
         flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
-        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags)
+        ok_pos = bool(user32.SetWindowPos(h_win, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags))
         # Re-apply exact monitor rect once frame/menu recalculation completes
-        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags)
+        ok_pos = bool(user32.SetWindowPos(h_win, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags)) or ok_pos
+        final_rect = wintypes.RECT()
+        user32.GetWindowRect(h_win, ctypes.byref(final_rect))
         self._enabled = True
         return {
-            "ok": True,
-            "borderless": True,
+            "ok": ok_pos,
+            "borderless": ok_pos,
             "exited_exclusive_fullscreen": exited_exclusive,
             "hwnd": hwnd,
             "title": title,
-            "geometry": [mon_left, mon_top, mon_w, mon_h],
+            "geometry": [
+                int(final_rect.left),
+                int(final_rect.top),
+                int(final_rect.right - final_rect.left),
+                int(final_rect.bottom - final_rect.top),
+            ],
+            "target_geometry": [mon_left, mon_top, mon_w, mon_h],
         }
 
     @staticmethod
     def _exit_exclusive_fullscreen(user32: Any, hwnd: int, gwl_style: int, ws_caption: int) -> bool:
         """Send Alt+Enter to exit native DirectX exclusive fullscreen into Windowed mode."""
+        from ctypes import wintypes
+
+        h_win = wintypes.HWND(hwnd)
         VK_MENU = 0x12
         VK_RETURN = 0x0D
         KEYEVENTF_KEYUP = 0x0002
         try:
-            user32.SetForegroundWindow(hwnd)
+            user32.SetForegroundWindow(h_win)
             time.sleep(0.12)
             user32.keybd_event(VK_MENU, 0, 0, 0)
             time.sleep(0.03)
@@ -271,9 +394,9 @@ class BorderlessWindowController:
             user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline:
-                if not user32.IsWindow(hwnd):
+                if not user32.IsWindow(h_win):
                     return False
-                st = int(user32.GetWindowLongW(hwnd, gwl_style))
+                st = int(user32.GetWindowLongW(h_win, gwl_style))
                 if (st & ws_caption) != 0:
                     time.sleep(0.15)
                     return True
@@ -292,31 +415,33 @@ class BorderlessWindowController:
             return {"ok": True, "borderless": False, "restored": False}
 
         import ctypes
+        from ctypes import wintypes
 
         prev_dpi = self._enter_per_monitor_dpi_context()
         try:
-            user32 = ctypes.windll.user32
+            user32 = _get_win32_user32()
             saved = self._saved
             self._saved = None
             self._enabled = False
+            h_win = wintypes.HWND(saved.hwnd)
 
-            if not user32.IsWindow(saved.hwnd):
+            if not user32.IsWindow(h_win):
                 return {"ok": True, "borderless": False, "restored": False, "note": "Window already closed."}
 
             GWL_STYLE = -16
             GWL_EXSTYLE = -20
-            HWND_NOTOPMOST = -2
+            HWND_NOTOPMOST = wintypes.HWND(-2)
             SWP_FRAMECHANGED = 0x0020
             SWP_SHOWWINDOW = 0x0040
             SWP_NOOWNERZORDER = 0x0200
 
-            user32.SetWindowLongW(saved.hwnd, GWL_STYLE, ctypes.c_long(saved.style).value)
-            user32.SetWindowLongW(saved.hwnd, GWL_EXSTYLE, ctypes.c_long(saved.ex_style).value)
+            user32.SetWindowLongW(h_win, GWL_STYLE, ctypes.c_long(saved.style).value)
+            user32.SetWindowLongW(h_win, GWL_EXSTYLE, ctypes.c_long(saved.ex_style).value)
             if saved.hmenu:
-                user32.SetMenu(saved.hwnd, saved.hmenu)
+                user32.SetMenu(h_win, wintypes.HMENU(saved.hmenu))
             left, top, right, bottom = saved.rect
             user32.SetWindowPos(
-                saved.hwnd,
+                h_win,
                 HWND_NOTOPMOST,
                 left,
                 top,

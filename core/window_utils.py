@@ -82,20 +82,62 @@ class BorderlessWindowController:
             return None, ""
         return found[0]
 
+    @staticmethod
+    def _enter_per_monitor_dpi_context() -> Optional[int]:
+        """Temporarily switch ONLY the current thread to Per-Monitor-V2 DPI awareness.
+
+        Unlike SetProcessDPIAware() (which silently fails once Tkinter creates a window),
+        SetThreadDpiAwarenessContext(-4) works at any time so GetMonitorInfoW/SetWindowPos
+        operate in exact physical pixels (e.g. 1920x1080 instead of 125%-virtualized 1536x864)
+        without shrinking Tkinter's own UI.
+        """
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            fn = getattr(user32, "SetThreadDpiAwarenessContext", None)
+            if fn is None:
+                return None
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_void_p
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+            prev = fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            return int(prev) if prev else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _leave_dpi_context(prev_ctx: Optional[int]) -> None:
+        if not prev_ctx:
+            return
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            fn = getattr(user32, "SetThreadDpiAwarenessContext", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_void_p]
+                fn.restype = ctypes.c_void_p
+                fn(ctypes.c_void_p(prev_ctx))
+        except Exception:
+            pass
+
     def enable(self, title_hints: Optional[Iterable[str]] = None) -> Dict[str, Any]:
-        """Switch the matched game window to borderless windowed fullscreen."""
+        """Switch the matched game window to true edge-to-edge borderless windowed fullscreen."""
         if not self._is_windows():
             return {"ok": False, "borderless": False, "error": "Borderless mode is only supported on Windows."}
 
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.windll.user32
+        prev_dpi = self._enter_per_monitor_dpi_context()
         try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
+            return self._enable_win32(ctypes, wintypes, title_hints=title_hints)
+        finally:
+            self._leave_dpi_context(prev_dpi)
 
+    def _enable_win32(self, ctypes: Any, wintypes: Any, title_hints: Optional[Iterable[str]] = None) -> Dict[str, Any]:
+        user32 = ctypes.windll.user32
         hwnd: Optional[int] = None
         title = ""
         if self._saved is not None and user32.IsWindow(self._saved.hwnd):
@@ -115,6 +157,7 @@ class BorderlessWindowController:
 
         GWL_STYLE = -16
         GWL_EXSTYLE = -20
+        WS_POPUP = 0x80000000
         WS_CAPTION = 0x00C00000
         WS_THICKFRAME = 0x00040000
         WS_MINIMIZEBOX = 0x00020000
@@ -132,8 +175,8 @@ class BorderlessWindowController:
         SWP_SHOWWINDOW = 0x0040
         SWP_NOOWNERZORDER = 0x0200
 
-        # Ensure window is not minimized before capturing rect/style
-        if user32.IsIconic(hwnd):
+        # Ensure window is not minimized/maximized before capturing rect/style
+        if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
             user32.ShowWindow(hwnd, SW_RESTORE)
 
         if self._saved is None:
@@ -174,23 +217,18 @@ class BorderlessWindowController:
 
         strip_style = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER
         strip_ex = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
-        new_style = self._saved.style & ~strip_style
+        new_style = (self._saved.style & ~strip_style) | WS_POPUP
         new_ex = self._saved.ex_style & ~strip_ex
 
         # Hide classic Win32 menu bar ("系统(S) / 帮助(H)") without destroying the handle
         if self._saved.hmenu:
             user32.SetMenu(hwnd, 0)
-        user32.SetWindowLongW(hwnd, GWL_STYLE, new_style)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
-        user32.SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            mon_left,
-            mon_top,
-            mon_w,
-            mon_h,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
-        )
+        user32.SetWindowLongW(hwnd, GWL_STYLE, ctypes.c_long(new_style).value)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ctypes.c_long(new_ex).value)
+        flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags)
+        # Re-apply exact monitor rect once frame/menu recalculation completes
+        user32.SetWindowPos(hwnd, HWND_NOTOPMOST, mon_left, mon_top, mon_w, mon_h, flags)
         self._enabled = True
         return {
             "ok": True,
@@ -211,42 +249,46 @@ class BorderlessWindowController:
 
         import ctypes
 
-        user32 = ctypes.windll.user32
-        saved = self._saved
-        self._saved = None
-        self._enabled = False
+        prev_dpi = self._enter_per_monitor_dpi_context()
+        try:
+            user32 = ctypes.windll.user32
+            saved = self._saved
+            self._saved = None
+            self._enabled = False
 
-        if not user32.IsWindow(saved.hwnd):
-            return {"ok": True, "borderless": False, "restored": False, "note": "Window already closed."}
+            if not user32.IsWindow(saved.hwnd):
+                return {"ok": True, "borderless": False, "restored": False, "note": "Window already closed."}
 
-        GWL_STYLE = -16
-        GWL_EXSTYLE = -20
-        HWND_NOTOPMOST = -2
-        SWP_FRAMECHANGED = 0x0020
-        SWP_SHOWWINDOW = 0x0040
-        SWP_NOOWNERZORDER = 0x0200
+            GWL_STYLE = -16
+            GWL_EXSTYLE = -20
+            HWND_NOTOPMOST = -2
+            SWP_FRAMECHANGED = 0x0020
+            SWP_SHOWWINDOW = 0x0040
+            SWP_NOOWNERZORDER = 0x0200
 
-        user32.SetWindowLongW(saved.hwnd, GWL_STYLE, saved.style)
-        user32.SetWindowLongW(saved.hwnd, GWL_EXSTYLE, saved.ex_style)
-        if saved.hmenu:
-            user32.SetMenu(saved.hwnd, saved.hmenu)
-        left, top, right, bottom = saved.rect
-        user32.SetWindowPos(
-            saved.hwnd,
-            HWND_NOTOPMOST,
-            left,
-            top,
-            max(320, right - left),
-            max(240, bottom - top),
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
-        )
-        return {
-            "ok": True,
-            "borderless": False,
-            "restored": True,
-            "hwnd": saved.hwnd,
-            "title": saved.title,
-        }
+            user32.SetWindowLongW(saved.hwnd, GWL_STYLE, ctypes.c_long(saved.style).value)
+            user32.SetWindowLongW(saved.hwnd, GWL_EXSTYLE, ctypes.c_long(saved.ex_style).value)
+            if saved.hmenu:
+                user32.SetMenu(saved.hwnd, saved.hmenu)
+            left, top, right, bottom = saved.rect
+            user32.SetWindowPos(
+                saved.hwnd,
+                HWND_NOTOPMOST,
+                left,
+                top,
+                max(320, right - left),
+                max(240, bottom - top),
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+            )
+            return {
+                "ok": True,
+                "borderless": False,
+                "restored": True,
+                "hwnd": saved.hwnd,
+                "title": saved.title,
+            }
+        finally:
+            self._leave_dpi_context(prev_dpi)
 
     def toggle(self, title_hints: Optional[Iterable[str]] = None) -> Dict[str, Any]:
         """Toggle between borderless fullscreen and original windowed mode."""

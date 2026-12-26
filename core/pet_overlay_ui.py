@@ -19,10 +19,13 @@ import argparse
 import math
 import platform
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.config import AppConfig, VoiceConfig, load_config
 from core.mcp_hud_bridge import MCPHudBridge
+from core.voice import SenseVoiceSTT, VoiceSynthesizer, match_spoken_fork_choice
 from core.window_utils import BorderlessWindowController, DEFAULT_TITLE_HINTS, raise_window_topmost
 
 DEFAULT_SKIN_DIR = Path(__file__).resolve().parent.parent / "assets" / "pet_gemini"
@@ -56,10 +59,12 @@ def run_pet_overlay(
     start_borderless: bool = False,
     pet_size: int = 210,
     bubble_auto_hide_ms: int = 9000,
+    voice_config: Optional[VoiceConfig] = None,
 ) -> int:
     """Launch the PySide6 desktop pet overlay event loop."""
-    from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QSize, Qt, QTimer
+    from PySide6.QtCore import QBuffer, QEasingCurve, QIODevice, QPoint, QPropertyAnimation, QSize, Qt, QTimer, QUrl, Signal
     from PySide6.QtGui import QColor, QFont, QIcon, QMovie, QPainter, QPixmap
+    from PySide6.QtMultimedia import QAudioFormat, QAudioOutput, QAudioSource, QMediaDevices, QMediaPlayer
     from PySide6.QtWidgets import (
         QApplication,
         QFrame,
@@ -77,6 +82,7 @@ def run_pet_overlay(
     bridge = MCPHudBridge(Path(bridge_dir))
     resolved_skin = Path(skin_dir) if skin_dir else DEFAULT_SKIN_DIR
     hints = tuple(title_hints) if title_hints else DEFAULT_TITLE_HINTS
+    vcfg = voice_config or VoiceConfig()
 
     class _PetAvatarWidget(QLabel):
         """Draggable, clickable transparent chibi avatar with gentle bobbing & mood switching."""
@@ -151,14 +157,16 @@ def run_pet_overlay(
             if hop:
                 self._hop_frames = 10
 
-        def tick_animation(self) -> None:
-            self._bob_phase = (self._bob_phase + 0.14) % (2.0 * math.pi)
+        def tick_animation(self, *, speaking: bool = False) -> None:
+            step = 0.28 if speaking else 0.14
+            self._bob_phase = (self._bob_phase + step) % (2.0 * math.pi)
             if self._hop_frames > 0:
                 t = (10 - self._hop_frames) / 10.0
                 dy = int(-10 * math.sin(t * math.pi))
                 self._hop_frames -= 1
             else:
-                dy = int(round(3.5 * math.sin(self._bob_phase)))
+                amp = 5.5 if speaking else 3.5
+                dy = int(round(amp * math.sin(self._bob_phase)))
             self.setContentsMargins(0, max(0, 7 + dy), 0, max(0, 7 - dy))
 
         def enterEvent(self, event) -> None:
@@ -206,9 +214,15 @@ def run_pet_overlay(
             super().mouseReleaseEvent(event)
 
     class GeminiDesktopPet(QWidget):
-        """Frameless per-pixel translucent desktop pet + smart speech bubble HUD."""
+        """Frameless per-pixel translucent desktop pet + smart speech bubble HUD + Voice I/O."""
 
         BUBBLE_W = 316
+
+        _sig_audio_ready = Signal(str, str)
+        _sig_voice_status = Signal(str)
+        _sig_stt_result = Signal(str)
+        _sig_ptt_start = Signal()
+        _sig_ptt_stop = Signal()
 
         def __init__(self) -> None:
             super().__init__()
@@ -224,9 +238,13 @@ def run_pet_overlay(
             self._auto_borderless = bool(start_borderless)
             self._auto_borderless_hwnd: Optional[int] = None
             self._paused = bridge.is_paused()
-            self._last_msg_id = 0
-            self._history: List[Dict[str, Any]] = []
+            # Prime last_msg_id from existing state so restart doesn't replay stale speech
+            init_st = bridge.read_state()
+            init_msgs = list(init_st.get("messages") or [])
+            self._last_msg_id = max((int(m.get("id", 0)) for m in init_msgs), default=0)
+            self._history: List[Dict[str, Any]] = init_msgs[-30:]
             self._rendered_fork_key = ""
+            self._current_fork_options: List[Dict[str, Any]] = []
             self._has_active_fork = False
             self._show_history = False
             self._show_input = False
@@ -234,12 +252,44 @@ def run_pet_overlay(
             self._bubble_on_left = True
             self._poll_tick = 0
 
+            # Voice TTS & Push-to-Talk STT state
+            self._voice_enabled = bool(vcfg.enabled)
+            self._stt_enabled = bool(vcfg.stt_enabled)
+            self._ptt_hotkey = (vcfg.ptt_hotkey or "f9").strip().lower()
+            self._ptt_active = False
+            self._audio_source: Optional[QAudioSource] = None
+            self._audio_buf: Optional[QBuffer] = None
+            self._kb_hooks: List[Any] = []
+
+            self._audio_out = QAudioOutput(self)
+            self._audio_out.setVolume(float(vcfg.tts_volume))
+            self._media_player = QMediaPlayer(self)
+            self._media_player.setAudioOutput(self._audio_out)
+
+            self._tts = VoiceSynthesizer(
+                config=vcfg,
+                on_audio_ready=lambda p, backend: self._sig_audio_ready.emit(str(p), backend),
+                on_status=lambda msg: self._sig_voice_status.emit(msg),
+            )
+            self._stt = SenseVoiceSTT(
+                model_dir=vcfg.stt_model_dir,
+                language=vcfg.stt_language,
+                on_status=lambda msg: self._sig_voice_status.emit(msg),
+            )
+
+            self._sig_audio_ready.connect(self._on_audio_ready)
+            self._sig_voice_status.connect(self._on_voice_status)
+            self._sig_stt_result.connect(self._on_stt_result)
+            self._sig_ptt_start.connect(self._start_ptt_recording)
+            self._sig_ptt_stop.connect(self._stop_ptt_recording)
+
             self._build_ui()
             self._place_initial_position()
+            self._init_ptt_hotkey()
 
             # Timers
             self._anim_timer = QTimer(self)
-            self._anim_timer.timeout.connect(self._avatar.tick_animation)
+            self._anim_timer.timeout.connect(self._on_anim_tick)
             self._anim_timer.start(55)
 
             self._poll_timer = QTimer(self)
@@ -455,6 +505,19 @@ def run_pet_overlay(
             t_lay = QHBoxLayout(self._toolbar)
             t_lay.setContentsMargins(5, 2, 5, 2)
             t_lay.setSpacing(2)
+
+            self._btn_voice = QPushButton("🔊" if self._voice_enabled else "🔇", self._toolbar)
+            self._btn_voice.setToolTip(f"切换语音播报（{self._tts.active_provider_label}）")
+            self._btn_voice.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._btn_voice.clicked.connect(self._on_toggle_voice)
+            t_lay.addWidget(self._btn_voice)
+
+            self._btn_mic = QPushButton("🎤", self._toolbar)
+            self._btn_mic.setToolTip(f"按住说话下指令（或全局按住 {self._ptt_hotkey.upper()}）")
+            self._btn_mic.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._btn_mic.pressed.connect(self._start_ptt_recording)
+            self._btn_mic.released.connect(self._stop_ptt_recording)
+            t_lay.addWidget(self._btn_mic)
 
             self._btn_borderless = QPushButton("无边框", self._toolbar)
             self._btn_borderless.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -687,11 +750,164 @@ def run_pet_overlay(
                 lines.append(f"[{ts}] {title}\n{m.get('text', '')}")
             self._body_label.setText("\n\n".join(lines) if lines else "暂无消息记录。")
 
+        def _on_anim_tick(self) -> None:
+            is_speaking = self._media_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self._avatar.tick_animation(speaking=is_speaking)
+
+        def _init_ptt_hotkey(self) -> None:
+            if not self._stt_enabled or not self._ptt_hotkey:
+                return
+            try:
+                import keyboard
+
+                def _on_press(_e) -> None:
+                    if not self._ptt_active:
+                        self._sig_ptt_start.emit()
+
+                def _on_release(_e) -> None:
+                    if self._ptt_active:
+                        self._sig_ptt_stop.emit()
+
+                h1 = keyboard.on_press_key(self._ptt_hotkey, _on_press, suppress=False)
+                h2 = keyboard.on_release_key(self._ptt_hotkey, _on_release, suppress=False)
+                self._kb_hooks.extend([h1, h2])
+            except Exception:
+                pass
+
+        def _pick_audio_input(self):
+            inputs = list(QMediaDevices.audioInputs())
+            default_dev = QMediaDevices.defaultAudioInput()
+            if not inputs:
+                return default_dev
+            # Prefer a physical microphone over Steam Streaming virtual microphone
+            def_desc = default_dev.description().lower() if not default_dev.isNull() else ""
+            if def_desc and "steam streaming" not in def_desc:
+                return default_dev
+            for dev in inputs:
+                if "steam streaming" not in dev.description().lower():
+                    return dev
+            return default_dev
+
+        def _stop_tts_playback(self) -> None:
+            self._tts.cancel_pending()
+            if self._media_player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
+                self._media_player.stop()
+
+        def _on_toggle_voice(self) -> None:
+            self._voice_enabled = not self._voice_enabled
+            self._tts.config.enabled = self._voice_enabled
+            self._btn_voice.setText("🔊" if self._voice_enabled else "🔇")
+            if not self._voice_enabled:
+                self._stop_tts_playback()
+                self._status_label.setText("语音播报已静音")
+            else:
+                self._status_label.setText(f"语音已开启 · {self._tts.active_provider_label}")
+                self._tts.speak("语音播报开启啦！")
+
+        def _on_audio_ready(self, file_path: str, _backend: str) -> None:
+            if not self._voice_enabled or self._ptt_active:
+                return
+            self._media_player.stop()
+            self._media_player.setSource(QUrl.fromLocalFile(file_path))
+            self._media_player.play()
+
+        def _on_voice_status(self, msg: str) -> None:
+            self._status_label.setText(msg)
+            self._show_bubble(auto_hide=True)
+
+        def _start_ptt_recording(self) -> None:
+            if not self._stt_enabled or self._ptt_active:
+                return
+            # Barge-in: immediately interrupt TTS when player speaks
+            self._stop_tts_playback()
+            dev = self._pick_audio_input()
+            if dev.isNull():
+                self._on_voice_status("未检测到可用麦克风设备")
+                return
+            fmt = QAudioFormat()
+            fmt.setSampleRate(16000)
+            fmt.setChannelCount(1)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if not dev.isFormatSupported(fmt):
+                fmt = dev.preferredFormat()
+
+            self._audio_buf = QBuffer(self)
+            self._audio_buf.open(QIODevice.OpenModeFlag.ReadWrite)
+            self._audio_source = QAudioSource(dev, fmt, self)
+            self._audio_source.start(self._audio_buf)
+            self._ptt_active = True
+            self._btn_mic.setText("🔴")
+            self._avatar.set_mood("alert", hop=True)
+            self._bubble_header.setText(f"🎤 正在听你说话…（松开 {self._ptt_hotkey.upper()} 发送）")
+            self._body_label.setText("请说话，比如「走左边」「这回合先回血」「换米拉库露上」…")
+            self._show_bubble(auto_hide=False)
+
+        def _stop_ptt_recording(self) -> None:
+            if not self._ptt_active:
+                return
+            self._ptt_active = False
+            self._btn_mic.setText("🎤")
+            pcm_bytes = b""
+            sample_rate = 16000
+            if self._audio_source is not None:
+                sample_rate = int(self._audio_source.format().sampleRate() or 16000)
+                self._audio_source.stop()
+                self._audio_source.deleteLater()
+                self._audio_source = None
+            if self._audio_buf is not None:
+                pcm_bytes = bytes(self._audio_buf.data())
+                self._audio_buf.close()
+                self._audio_buf.deleteLater()
+                self._audio_buf = None
+
+            if len(pcm_bytes) < 3200:
+                self._status_label.setText("按住时间太短，未识别到语音")
+                self._show_bubble(auto_hide=True)
+                return
+
+            self._avatar.set_mood("thinking")
+            self._bubble_header.setText("✦ 正在识别语音…")
+            self._body_label.setText("SenseVoice 本地识别中…")
+            self._show_bubble(auto_hide=False)
+
+            def _worker() -> None:
+                try:
+                    text = self._stt.transcribe_pcm16(pcm_bytes, sample_rate=sample_rate)
+                    self._sig_stt_result.emit(text)
+                except Exception as err:
+                    self._sig_voice_status.emit(f"语音识别失败：{err}")
+
+            threading.Thread(target=_worker, name="autorpg-stt", daemon=True).start()
+
+        def _on_stt_result(self, text: str) -> None:
+            clean = (text or "").strip()
+            if not clean:
+                self._status_label.setText("没有听清，可以再按住说一次")
+                self._avatar.set_mood("idle")
+                self._show_bubble(auto_hide=True)
+                return
+
+            # If a map fork is active and user spoke a route choice ("走左边" / "选一" / "走2"), trigger fork_choice!
+            if self._has_active_fork and self._current_fork_options:
+                matched = match_spoken_fork_choice(clean, self._current_fork_options)
+                if matched is not None:
+                    lbl = str(matched.get("label") or clean)
+                    bt = int(matched.get("branch_type", 0))
+                    bridge.send_user_message(f"语音选路：{lbl}（原话：{clean}）", kind="fork_choice", branch_type=bt)
+                    self._avatar.set_mood("happy", hop=True)
+                    self._on_poll()
+                    return
+
+            bridge.send_user_message(clean, kind="directive")
+            self._avatar.set_mood("happy", hop=True)
+            self._on_poll()
+
         def _render_fork_buttons(self, options: List[Dict[str, Any]]) -> None:
             key = "|".join(f"{o.get('branch_type')}:{o.get('label')}" for o in options)
             if key == self._rendered_fork_key:
                 return
             self._rendered_fork_key = key
+            self._current_fork_options = list(options)
             self._has_active_fork = bool(options)
 
             while self._fork_layout.count():
@@ -744,9 +960,13 @@ def run_pet_overlay(
                     self._render_history_text()
                 else:
                     self._render_latest_text()
-                mood = choose_pet_mood(phase, new_msgs[-1])
+                latest = new_msgs[-1]
+                mood = choose_pet_mood(phase, latest)
                 self._avatar.set_mood(mood, hop=True)
                 self._show_bubble(auto_hide=(not self._has_active_fork))
+                # Speak fresh AI messages aloud (never echo back user's own directives)
+                if self._voice_enabled and str(latest.get("kind") or "") != "user" and not self._ptt_active:
+                    self._tts.speak(str(latest.get("text") or ""))
             elif not self._has_active_fork:
                 self._avatar.set_mood(choose_pet_mood(phase, None), hop=False)
 
@@ -764,6 +984,16 @@ def run_pet_overlay(
                 self._raise_topmost()
 
         def closeEvent(self, event) -> None:
+            self._stop_tts_playback()
+            self._tts.close()
+            for hook in self._kb_hooks:
+                try:
+                    import keyboard
+
+                    keyboard.unhook(hook)
+                except Exception:
+                    pass
+            self._kb_hooks.clear()
             if self._window_ctl.is_enabled:
                 try:
                     self._window_ctl.restore()
@@ -802,17 +1032,30 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Auto-enable reversible borderless fullscreen as soon as the game window appears",
     )
     parser.add_argument("--size", type=int, default=210, help="Pet avatar size in pixels (default: 210)")
+    parser.add_argument("--config", default="config.yaml", help="Optional path to config.yaml (reads voice settings)")
+    parser.add_argument("--no-voice", action="store_true", help="Start with TTS voice muted")
+    parser.add_argument("--ptt-key", default=None, help="Override Push-to-Talk hotkey (default: f9)")
+    parser.add_argument("--fish-ref-id", default=None, help="Override Fish Audio voice reference_id")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    cfg = load_config(args.config) if Path(args.config).exists() else AppConfig()
+    vcfg = cfg.voice.model_copy()
+    if args.no_voice:
+        vcfg.enabled = False
+    if args.ptt_key:
+        vcfg.ptt_hotkey = args.ptt_key
+    if args.fish_ref_id:
+        vcfg.fish_audio_reference_id = args.fish_ref_id
     return run_pet_overlay(
         bridge_dir=args.bridge_dir,
         skin_dir=args.skin_dir,
         title_hints=args.title_hint,
         start_borderless=bool(args.borderless),
         pet_size=max(96, min(320, int(args.size))),
+        voice_config=vcfg,
     )
 
 

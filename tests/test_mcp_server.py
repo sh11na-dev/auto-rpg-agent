@@ -266,3 +266,39 @@ def test_pet_overlay_mood_mapping_and_default_gemini_sprites():
     for mood in ("idle", "thinking", "happy", "alert"):
         sprite = DEFAULT_SKIN_DIR / f"{mood}.png"
         assert sprite.exists() and sprite.stat().st_size > 1000
+
+
+def test_voice_text_cleanup_homophones_fork_matching_and_fish_config(monkeypatch):
+    from core.config import VoiceConfig
+    from core.voice import (
+        VoiceSynthesizer,
+        clean_text_for_speech,
+        match_spoken_fork_choice,
+        normalize_rpg_transcript,
+    )
+
+    assert clean_text_for_speech("✦ **T1 连招**：先0费起手，火之矢压轴！ https://example.com") == "T1 连招：先0费起手，火之矢压轴！"
+    assert normalize_rpg_transcript("让西露治疗，米拉库路换上来，开启穷追猛达") == "让希露治疗，米拉库露换上来，开启穷追猛打"
+
+    forks = [
+        {"index": 0, "branch_type": 0, "label": "喽啰全杀掉，经验值！"},
+        {"index": 1, "branch_type": 2, "label": "我去侦察过了 这边这条路是安全的"},
+    ]
+    assert match_spoken_fork_choice("走左边吧", forks)["branch_type"] == 0
+    assert match_spoken_fork_choice("选第二个", forks)["branch_type"] == 2
+    assert match_spoken_fork_choice("安全", forks)["branch_type"] == 2
+    assert match_spoken_fork_choice("先回血", forks) is None
+
+    monkeypatch.delenv("FISH_AUDIO_API_KEY", raising=False)
+    vcfg = VoiceConfig()
+    assert vcfg.fish_audio_reference_id == "d43a973ef6784a8183959c0d115feb7f"
+    assert vcfg.resolve_fish_api_key() is None
+    synth_edge = VoiceSynthesizer(config=vcfg)
+    assert "Edge TTS" in synth_edge.active_provider_label
+    synth_edge.close()
+
+    monkeypatch.setenv("FISH_AUDIO_API_KEY", "test-fish-key")
+    assert vcfg.resolve_fish_api_key() == "test-fish-key"
+    synth_fish = VoiceSynthesizer(config=vcfg)
+    assert "Fish Audio" in synth_fish.active_provider_label
+    synth_fish.close()

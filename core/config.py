@@ -86,12 +86,36 @@ class KnowledgeConfig(BaseModel):
     cache_dir: str = ".cache/codex"
 
 
+class VoiceConfig(BaseModel):
+    enabled: bool = True
+    tts_provider: Literal["auto", "fish_audio", "edge_tts"] = "auto"
+    fish_audio_api_key: Optional[str] = None
+    fish_audio_api_key_env: str = "FISH_AUDIO_API_KEY"
+    fish_audio_reference_id: str = "d43a973ef6784a8183959c0d115feb7f"
+    fish_audio_model: str = "s1"
+    fish_audio_base_url: str = "https://api.fish.audio/v1/tts"
+    edge_tts_voice: str = "zh-CN-XiaoyiNeural"
+    tts_volume: float = Field(default=0.85, ge=0.0, le=1.0)
+    tts_max_chars: int = Field(default=90, ge=15, le=300)
+    stt_enabled: bool = True
+    ptt_hotkey: str = "f9"
+    stt_model_dir: str = ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    stt_language: str = "zh"
+
+    def resolve_fish_api_key(self) -> Optional[str]:
+        if self.fish_audio_api_key and self.fish_audio_api_key.strip():
+            return self.fish_audio_api_key.strip()
+        env_val = os.environ.get(self.fish_audio_api_key_env, "").strip()
+        return env_val or None
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
 
 
 def load_config(path: Optional[str | Path] = None) -> AppConfig:

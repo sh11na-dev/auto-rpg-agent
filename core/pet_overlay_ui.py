@@ -255,7 +255,8 @@ def run_pet_overlay(
             # Voice TTS & Push-to-Talk STT state
             self._voice_enabled = bool(vcfg.enabled)
             self._stt_enabled = bool(vcfg.stt_enabled)
-            self._ptt_hotkey = (vcfg.ptt_hotkey or "f9").strip().lower()
+            self._ptt_hotkey = (vcfg.ptt_hotkey or "space").strip().lower()
+            self._ptt_label = "空格" if self._ptt_hotkey == "space" else self._ptt_hotkey.upper()
             self._ptt_active = False
             self._audio_source: Optional[QAudioSource] = None
             self._audio_buf: Optional[QBuffer] = None
@@ -513,7 +514,7 @@ def run_pet_overlay(
             t_lay.addWidget(self._btn_voice)
 
             self._btn_mic = QPushButton("🎤", self._toolbar)
-            self._btn_mic.setToolTip(f"按住说话下指令（或全局按住 {self._ptt_hotkey.upper()}）")
+            self._btn_mic.setToolTip(f"按住说话下指令（或全局按住 {self._ptt_label}）")
             self._btn_mic.setCursor(Qt.CursorShape.PointingHandCursor)
             self._btn_mic.pressed.connect(self._start_ptt_recording)
             self._btn_mic.released.connect(self._stop_ptt_recording)
@@ -818,6 +819,9 @@ def run_pet_overlay(
         def _start_ptt_recording(self) -> None:
             if not self._stt_enabled or self._ptt_active:
                 return
+            # Avoid triggering Spacebar PTT while typing inside the pet's own text input box
+            if self._ptt_hotkey == "space" and self._input_edit.hasFocus():
+                return
             # Barge-in: immediately interrupt TTS when player speaks
             self._stop_tts_playback()
             dev = self._pick_audio_input()
@@ -838,7 +842,7 @@ def run_pet_overlay(
             self._ptt_active = True
             self._btn_mic.setText("🔴")
             self._avatar.set_mood("alert", hop=True)
-            self._bubble_header.setText(f"🎤 正在听你说话…（松开 {self._ptt_hotkey.upper()} 发送）")
+            self._bubble_header.setText(f"🎤 正在听你说话…（松开 {self._ptt_label} 发送）")
             self._body_label.setText("请说话，比如「走左边」「这回合先回血」「换米拉库露上」…")
             self._show_bubble(auto_hide=False)
 
@@ -1034,7 +1038,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--size", type=int, default=210, help="Pet avatar size in pixels (default: 210)")
     parser.add_argument("--config", default="config.yaml", help="Optional path to config.yaml (reads voice settings)")
     parser.add_argument("--no-voice", action="store_true", help="Start with TTS voice muted")
-    parser.add_argument("--ptt-key", default=None, help="Override Push-to-Talk hotkey (default: f9)")
+    parser.add_argument("--ptt-key", default=None, help="Override Push-to-Talk hotkey (default: space)")
     parser.add_argument("--fish-ref-id", default=None, help="Override Fish Audio voice reference_id")
     return parser.parse_args(argv)
 

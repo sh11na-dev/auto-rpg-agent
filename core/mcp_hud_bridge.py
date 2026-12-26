@@ -155,8 +155,29 @@ class MCPHudBridge:
     def clear_stale_interactive_state(
         self,
         status_text: str = "游戏未运行 · 待机中",
+        *,
+        clear_game_snapshots: bool = True,
     ) -> Dict[str, Any]:
-        """Clear stale fork/card choice buttons and reset header status when game is not running."""
+        """Clear stale fork/card choice buttons and obsolete bridge snapshots when game is not running."""
+        if clear_game_snapshots:
+            for fname in (
+                "card_select.r10",
+                "card_select.tmp",
+                "map_state.r10",
+                "map_state.tmp",
+                "binfo_state.r10",
+                "binfo_state.tmp",
+                "state.r10",
+                "state.tmp",
+                "result.r10",
+                "result.tmp",
+            ):
+                p = self.bridge_dir / fname
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
         st = self._load_state()
         st["phase"] = "idle"
         st["fork_options"] = []

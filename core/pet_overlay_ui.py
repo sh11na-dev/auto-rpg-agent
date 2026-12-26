@@ -883,6 +883,9 @@ def run_pet_overlay(
             t_lay.addWidget(btn_quit)
 
             self._toolbar.hide()
+            tb_sp = self._toolbar.sizePolicy()
+            tb_sp.setRetainSizeWhenHidden(True)
+            self._toolbar.setSizePolicy(tb_sp)
             p_lay.addWidget(self._toolbar, 0, Qt.AlignmentFlag.AlignCenter)
 
             self._root_layout.addWidget(self._bubble_card, 0, Qt.AlignmentFlag.AlignBottom)
@@ -918,15 +921,21 @@ def run_pet_overlay(
                     self._root_layout.addWidget(self._bubble_card, 0, Qt.AlignmentFlag.AlignBottom)
                 self.adjustSize()
 
-        def _keep_pet_anchored_after_resize(self, old_pet_global: QPoint) -> None:
+        def _keep_pet_anchored_after_resize(self, old_avatar_global: QPoint) -> None:
+            if self._pet_col.layout() is not None:
+                self._pet_col.layout().activate()
+            self._root_layout.activate()
             self.adjustSize()
-            new_pet_global = self._pet_col.mapToGlobal(QPoint(0, 0))
-            diff = old_pet_global - new_pet_global
+            if self._pet_col.layout() is not None:
+                self._pet_col.layout().activate()
+            self._root_layout.activate()
+            new_avatar_global = self._avatar.mapToGlobal(QPoint(0, 0))
+            diff = old_avatar_global - new_avatar_global
             if diff.x() or diff.y():
                 self.move(self.pos() + diff)
 
         def _show_bubble(self, *, auto_hide: bool = True, focus_input: bool = False) -> None:
-            anchor = self._pet_col.mapToGlobal(QPoint(0, 0))
+            anchor = self._avatar.mapToGlobal(QPoint(0, 0))
             self._bubble_card.show()
             self._keep_pet_anchored_after_resize(anchor)
             if focus_input:
@@ -942,7 +951,7 @@ def run_pet_overlay(
             self._show_input = False
             self._show_history = False
             self._input_row.hide()
-            anchor = self._pet_col.mapToGlobal(QPoint(0, 0))
+            anchor = self._avatar.mapToGlobal(QPoint(0, 0))
             self._bubble_card.hide()
             self._keep_pet_anchored_after_resize(anchor)
 
@@ -957,9 +966,7 @@ def run_pet_overlay(
                 self._hide_tools_timer.stop()
                 self._hide_bubble_timer.stop()
                 if not self._toolbar.isVisible():
-                    anchor = self._pet_col.mapToGlobal(QPoint(0, 0))
                     self._toolbar.show()
-                    self._keep_pet_anchored_after_resize(anchor)
             else:
                 self._hide_tools_timer.start(650)
                 if (
@@ -972,9 +979,8 @@ def run_pet_overlay(
 
         def _maybe_hide_toolbar(self) -> None:
             if not self.underMouse() and not self._hovered:
-                anchor = self._pet_col.mapToGlobal(QPoint(0, 0))
-                self._toolbar.hide()
-                self._keep_pet_anchored_after_resize(anchor)
+                if self._toolbar.isVisible():
+                    self._toolbar.hide()
 
         def enterEvent(self, event) -> None:
             self._on_hover_changed(True)

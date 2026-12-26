@@ -98,7 +98,7 @@ class VoiceConfig(BaseModel):
     tts_volume: float = Field(default=0.85, ge=0.0, le=1.0)
     tts_max_chars: int = Field(default=90, ge=15, le=300)
     stt_enabled: bool = True
-    ptt_hotkey: str = "space"
+    ptt_hotkey: str = "right ctrl"
     stt_model_dir: str = ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     stt_language: str = "zh"
 

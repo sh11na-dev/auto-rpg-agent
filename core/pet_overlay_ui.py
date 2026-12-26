@@ -255,8 +255,14 @@ def run_pet_overlay(
             # Voice TTS & Push-to-Talk STT state
             self._voice_enabled = bool(vcfg.enabled)
             self._stt_enabled = bool(vcfg.stt_enabled)
-            self._ptt_hotkey = (vcfg.ptt_hotkey or "space").strip().lower()
-            self._ptt_label = "空格" if self._ptt_hotkey == "space" else self._ptt_hotkey.upper()
+            self._ptt_hotkey = (vcfg.ptt_hotkey or "right ctrl").strip().lower()
+            _key_labels = {
+                "right ctrl": "右 Ctrl",
+                "right alt": "右 Alt",
+                "caps lock": "CapsLock",
+                "space": "空格",
+            }
+            self._ptt_label = _key_labels.get(self._ptt_hotkey, self._ptt_hotkey.upper())
             self._ptt_active = False
             self._audio_source: Optional[QAudioSource] = None
             self._audio_buf: Optional[QBuffer] = None
@@ -307,6 +313,10 @@ def run_pet_overlay(
 
             if self._auto_borderless:
                 QTimer.singleShot(300, lambda: self._try_apply_borderless(silent=True))
+
+            # Pre-warm local SenseVoiceSmall ONNX model in background so PTT recognition is instant (~0.2s)
+            if self._stt_enabled and self._stt.is_model_ready():
+                threading.Thread(target=self._stt._ensure_loaded, name="autorpg-stt-warm", daemon=True).start()
 
         def _build_ui(self) -> None:
             self._root_layout = QHBoxLayout(self)
@@ -1038,7 +1048,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--size", type=int, default=210, help="Pet avatar size in pixels (default: 210)")
     parser.add_argument("--config", default="config.yaml", help="Optional path to config.yaml (reads voice settings)")
     parser.add_argument("--no-voice", action="store_true", help="Start with TTS voice muted")
-    parser.add_argument("--ptt-key", default=None, help="Override Push-to-Talk hotkey (default: space)")
+    parser.add_argument("--ptt-key", default=None, help="Override Push-to-Talk hotkey (default: right ctrl)")
     parser.add_argument("--fish-ref-id", default=None, help="Override Fish Audio voice reference_id")
     return parser.parse_args(argv)
 

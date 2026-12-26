@@ -84,6 +84,6 @@ voice:
   tts_max_chars: 90
   # Local offline Chinese Push-to-Talk STT (sherpa-onnx SenseVoiceSmall int8)
   stt_enabled: true
-  ptt_hotkey: "space"
+  ptt_hotkey: "right ctrl"
   stt_model_dir: ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
   stt_language: "zh"

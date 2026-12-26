@@ -32,9 +32,10 @@ import numpy as np
 from core.config import VoiceConfig
 
 SENSEVOICE_MODEL_NAME = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
-SENSEVOICE_DOWNLOAD_URLS = (
-    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{SENSEVOICE_MODEL_NAME}.tar.bz2",
-    f"https://hf-mirror.com/csukuangfj/{SENSEVOICE_MODEL_NAME}/resolve/main/{SENSEVOICE_MODEL_NAME}.tar.bz2",
+SENSEVOICE_BASE_URLS = (
+    f"https://huggingface.co/csukuangfj/{SENSEVOICE_MODEL_NAME}/resolve/main",
+    f"https://hf-mirror.com/csukuangfj/{SENSEVOICE_MODEL_NAME}/resolve/main",
+    f"https://modelscope.cn/models/csukuangfj/{SENSEVOICE_MODEL_NAME}/resolve/master",
 )
 
 _DECOR_RE = re.compile(r"[✦★☆◆◇●■▲▼❓💬🎤🔊🔇※\*`#>\[\]]+")
@@ -318,30 +319,26 @@ class SenseVoiceSTT:
         if found is not None:
             return found
 
-        parent = self.model_dir.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        archive_path = parent / f"{SENSEVOICE_MODEL_NAME}.tar.bz2"
-
+        self.model_dir.mkdir(parents=True, exist_ok=True)
         last_err: Optional[Exception] = None
-        for url in SENSEVOICE_DOWNLOAD_URLS:
+        for base_url in SENSEVOICE_BASE_URLS:
             try:
                 if callable(self.on_status):
-                    self.on_status("首次语音识别：正在下载 SenseVoiceSmall 本地中文模型 (~155MB)…")
-                req = urllib.request.Request(url, headers={"User-Agent": "AutoRPG-Agent/1.0"})
-                with urllib.request.urlopen(req, timeout=180) as resp:
-                    tmp_arch = archive_path.with_suffix(".part")
-                    with open(tmp_arch, "wb") as fh:
-                        while True:
-                            buf = resp.read(262144)
-                            if not buf:
-                                break
-                            fh.write(buf)
-                    os.replace(tmp_arch, archive_path)
-                if callable(self.on_status):
-                    self.on_status("正在解压 SenseVoiceSmall 模型…")
-                with tarfile.open(archive_path, "r:bz2") as tf:
-                    tf.extractall(path=parent)
-                archive_path.unlink(missing_ok=True)
+                    self.on_status("首次语音识别：正在下载 SenseVoiceSmall 中文模型 (int8)…")
+                for fname in ("tokens.txt", "model.int8.onnx"):
+                    dst = self.model_dir / fname
+                    if dst.exists() and dst.stat().st_size > (10_000 if fname == "tokens.txt" else 1_000_000):
+                        continue
+                    req = urllib.request.Request(f"{base_url}/{fname}", headers={"User-Agent": "AutoRPG-Agent/1.0"})
+                    with urllib.request.urlopen(req, timeout=45) as resp:
+                        tmp = dst.with_suffix(dst.suffix + ".part")
+                        with open(tmp, "wb") as fh:
+                            while True:
+                                buf = resp.read(262144)
+                                if not buf:
+                                    break
+                                fh.write(buf)
+                        os.replace(tmp, dst)
                 found = self._find_model_files()
                 if found is not None:
                     if callable(self.on_status):

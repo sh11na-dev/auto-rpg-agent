@@ -94,9 +94,25 @@
         }
         var baseDir = process.cwd();
         try {
-            if (typeof StorageManager !== "undefined" && typeof StorageManager.localFileDirectoryPath === "function") {
-                baseDir = path.dirname(StorageManager.localFileDirectoryPath().replace(/[\\/]+$/, ""));
-            } else if (typeof window !== "undefined" && window.location && window.location.pathname) {
+            if (typeof StorageManager !== "undefined" && typeof StorageManager.fileDirectoryPath === "function") {
+                var mzSavePath = String(StorageManager.fileDirectoryPath() || "").replace(/[\\/]+$/, "");
+                if (mzSavePath) {
+                    baseDir = path.dirname(mzSavePath);
+                }
+            } else if (
+                typeof StorageManager !== "undefined" &&
+                typeof StorageManager.localFileDirectoryPath === "function"
+            ) {
+                var mvSavePath = String(StorageManager.localFileDirectoryPath() || "").replace(/[\\/]+$/, "");
+                if (mvSavePath) {
+                    baseDir = path.dirname(mvSavePath);
+                }
+            } else if (
+                typeof window !== "undefined" &&
+                window.location &&
+                window.location.protocol === "file:" &&
+                window.location.pathname
+            ) {
                 var locPath = decodeURIComponent(window.location.pathname);
                 if (process.platform === "win32" && locPath.startsWith("/")) {
                     locPath = locPath.slice(1);
@@ -106,7 +122,7 @@
         } catch (_err) {
             baseDir = process.cwd();
         }
-        return path.join(baseDir, BRIDGE_DIR_PARAM);
+        return path.resolve(baseDir, BRIDGE_DIR_PARAM);
     }
 
     var BRIDGE_DIR = resolveBridgeDir();
@@ -315,12 +331,37 @@
         var partyMembers = $gameParty.battleMembers();
         var troopMembers = $gameTroop.members();
 
+        var isTpbMode =
+            typeof BattleManager !== "undefined" &&
+            typeof BattleManager.isTpb === "function" &&
+            !!BattleManager.isTpb();
+
+        function readTpbInfo(battler) {
+            if (!isTpbMode || !battler) return null;
+            var pct = Math.max(0, Math.min(100, Math.round((Number(battler._tpbChargeTime) || 0) * 100)));
+            var st = String(battler._tpbState || "");
+            return { tpb_pct: pct, tpb_state: st };
+        }
+
         var allies = [];
         var activeActorIndex = -1;
         for (var i = 0; i < partyMembers.length; i++) {
             var a = partyMembers[i];
             var isActive = a === activeActor;
             if (isActive) activeActorIndex = i;
+            var allyExtra = {
+                mp: a.mp,
+                max_mp: a.mmp,
+                tp: typeof a.tp === "number" ? a.tp : 0,
+                max_tp: typeof a.maxTp === "function" ? a.maxTp() : 100,
+                is_active: isActive,
+                party_index: i
+            };
+            var allyTpb = readTpbInfo(a);
+            if (allyTpb) {
+                allyExtra.tpb_pct = allyTpb.tpb_pct;
+                allyExtra.tpb_state = allyTpb.tpb_state;
+            }
             allies.push({
                 id: "ally_" + i,
                 name: a.name(),
@@ -330,14 +371,7 @@
                 shield: 0,
                 buffs: collectBuffs(a),
                 intent: isActive ? "当前行动角色" : null,
-                extra: {
-                    mp: a.mp,
-                    max_mp: a.mmp,
-                    tp: typeof a.tp === "number" ? a.tp : 0,
-                    max_tp: typeof a.maxTp === "function" ? a.maxTp() : 100,
-                    is_active: isActive,
-                    party_index: i
-                }
+                extra: allyExtra
             });
         }
 
@@ -347,6 +381,24 @@
             if (typeof e.isAppeared === "function" && !e.isAppeared()) {
                 continue;
             }
+            var enemyExtra = {
+                mp: e.mp,
+                max_mp: e.mmp,
+                troop_index: j
+            };
+            var enemyIntent = null;
+            var enemyTpb = e.isAlive() ? readTpbInfo(e) : null;
+            if (enemyTpb) {
+                enemyExtra.tpb_pct = enemyTpb.tpb_pct;
+                enemyExtra.tpb_state = enemyTpb.tpb_state;
+                if (enemyTpb.tpb_state === "casting") {
+                    enemyIntent = "正在咏唱/蓄力准备出手";
+                } else if (enemyTpb.tpb_pct >= 80) {
+                    enemyIntent = "TPB " + enemyTpb.tpb_pct + "% (即将行动)";
+                } else {
+                    enemyIntent = "TPB " + enemyTpb.tpb_pct + "%";
+                }
+            }
             enemies.push({
                 id: "enemy_" + j,
                 name: e.name(),
@@ -355,12 +407,8 @@
                 max_hp: e.mhp,
                 shield: 0,
                 buffs: e.isAlive() ? collectBuffs(e) : ["阵亡"],
-                intent: null,
-                extra: {
-                    mp: e.mp,
-                    max_mp: e.mmp,
-                    troop_index: j
-                }
+                intent: enemyIntent,
+                extra: enemyExtra
             });
         }
 

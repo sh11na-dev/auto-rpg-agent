@@ -1,0 +1,1744 @@
+"""Lightweight, low-latency local companion runner for AutoRPG-Agent.
+
+Bridges `BattleSessionService(allow_world_actions=True)`, `MCPHudBridge` /
+`pet_overlay_ui`, and any OpenAI-compatible LLM (e.g. DeepSeek) over a persistent
+HTTPS keep-alive connection for sub-second turn planning, spoken chat/directives,
+map fork advice, and treasure card selection.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.config import AppConfig, LLMConfig, load_config
+from core.mcp_service import BattleSessionService
+from core.voice import match_spoken_fork_choice
+
+# ---------------------------------------------------------------------------
+# Compact System Prompts (< 1 KB each, strict JSON contracts, zero examples)
+# ---------------------------------------------------------------------------
+
+_INTENT_SYSTEM_PROMPT = (
+    "你是单机RPG实时语音陪玩助手。根据当前游戏状态与玩家原话，判断意图并给出自然简短的中文口语回复。\n"
+    "意图枚举：\n"
+    "- chat: 闲聊、提问或评价，不改变托管状态。\n"
+    "- start: 要求开始托管推图或开打。\n"
+    "- resume: 要求解除暂停并继续托管。\n"
+    "- pause: 要求暂停托管或稍等。\n"
+    "- directive: 给出明确战斗/养成战术指令（需提炼到 directive 字段供下回合优先执行）。\n"
+    "- stop: 要求关闭伴游程序或彻底退出。\n"
+    "约束：\n"
+    "1. 只输出严格JSON：{\"intent\":\"chat|start|pause|resume|directive|stop\",\"reply\":\"15-25字自然口语\",\"directive\":\"\"}。\n"
+    "2. 非 directive 时 directive 置为空字符串。\n"
+    "3. reply 不得包含Markdown符号或括号舞台说明。"
+)
+
+_BATTLE_SYSTEM_PROMPT = (
+    "你是单机RPG实时战术伴游AI。基于当前回合战场JSON规划本回合最优连招并口语播报。\n"
+    "硬性约束：\n"
+    "1. steps 数组仅可包含 usable_skills 中存在的 action_id，可按顺序放1到max_steps步。\n"
+    "2. 严格遵守 AP 预算，累计 cost_ap 不得超过 resources.AP；同一技能同回合不得超过 remaining_uses（未注明则最多1次）。\n"
+    "3. 若存在 pending_directive，在合法前提下优先满足该玩家指令。\n"
+    "4. 优先针对敌方弱点、威胁意图与护盾制定击杀/破防/保命连招；AP用尽或无收益动作时以 end_turn 收尾。\n"
+    "5. 只输出严格JSON：{\"steps\":[\"action_id\",...],\"say\":\"15-25字自然口语播报\"}。"
+)
+
+_FORK_SYSTEM_PROMPT = (
+    "你是单机RPG实时路线顾问。遇到地图分岔路时结合当前队伍HP与各路线说明给出推荐并征求玩家确认。\n"
+    "硬性约束：\n"
+    "1. recommended_index 必须是输入 options 中存在的整数 index。\n"
+    "2. reason 控制在15字以内，直指收益或风险。\n"
+    "3. say 控制在18-28字，自然口语说出推荐路线与理由并询问玩家确认。\n"
+    "4. 只输出严格JSON：{\"recommended_index\":0,\"reason\":\"...\",\"say\":\"...\"}。"
+)
+
+_CARD_SYSTEM_PROMPT = (
+    "你是单机RPG宝箱选卡顾问。综合候选卡与当前阵容直接决定拿取哪张卡。\n"
+    "优先级原则：\n"
+    "1. 带非空 on_get_event（触发参战/剧情事件）的卡具有最高优先级。\n"
+    "2. 其次综合稀有度、是否新卡、ATK/HP 面板、技能实用度及阵容补缺。\n"
+    "硬性约束：\n"
+    "1. pick_index 必须是输入 candidates 中存在的整数 index。\n"
+    "2. say 控制在15-25字，自然口语说明拿哪张卡及核心原因。\n"
+    "3. 只输出严格JSON：{\"pick_index\":0,\"say\":\"...\"}。"
+)
+
+_REVIEW_SYSTEM_PROMPT = (
+    "你是单机RPG语音陪玩助手。对刚结束的一场硬仗或BOSS战做1句简短自然的战后复盘（15-28字）。\n"
+    "只输出严格JSON：{\"say\":\"...\"}，不要使用Markdown。"
+)
+
+# ---------------------------------------------------------------------------
+# Fast zero-latency control word tables
+# ---------------------------------------------------------------------------
+
+_NEGATION_GUARDS = ("别", "不要", "不用", "先不", "不急", "等等再", "先聊", "不是", "吗", "呢", "?")
+_TAIL_STRIP_CHARS = " 　。！!？?，,、~～呀啊吧呢啦嘞嘛哦哈"
+
+_FAST_PAUSE_WORDS = frozenset(
+    {
+        "暂停",
+        "暂停一下",
+        "先暂停",
+        "先暂停一下",
+        "停",
+        "停一下",
+        "先停",
+        "停下",
+        "先停下",
+        "停一停",
+        "停一会儿",
+        "等一下",
+        "先等等",
+        "等会",
+        "等会儿",
+        "pause",
+    }
+)
+_FAST_START_WORDS = frozenset(
+    {"开推", "开始", "开始推图", "出发", "开打", "推图", "动起来", "start"}
+)
+_FAST_RESUME_WORDS = frozenset(
+    {"继续", "继续推图", "继续打", "继续吧", "接着推", "接着打", "恢复", "走吧", "resume"}
+)
+_FAST_STOP_WORDS = frozenset(
+    {"退出", "结束托管", "关掉", "下班", "停止托管", "关闭伴游", "stop", "exit", "quit"}
+)
+
+_NORMAL_RARITY = frozenset({"", "normal", "0", "通常", "common", "普通"})
+_RARE_RANK = {
+    "legend": 5,
+    "ssr": 5,
+    "ur": 5,
+    "gold": 4,
+    "金": 4,
+    "sr": 4,
+    "superrare": 4,
+    "rare": 3,
+    "银": 3,
+    "r": 3,
+    "稀有": 3,
+    "uncommon": 2,
+    "normal": 1,
+    "普通": 1,
+    "通常": 1,
+}
+
+
+def _extract_json_object(raw_text: str) -> str:
+    """Extract a JSON object from raw model text, stripping optional markdown fences."""
+    text = (raw_text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if fence:
+        return fence.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return text[start : end + 1]
+    return text
+
+
+def _has_proxy_env(scheme: str) -> bool:
+    """Check whether proxy environment variables are active for the target scheme."""
+    scheme_l = (scheme or "https").lower()
+    keys = ["ALL_PROXY", "all_proxy"]
+    if scheme_l == "https":
+        keys.extend(["HTTPS_PROXY", "https_proxy"])
+    elif scheme_l == "http":
+        keys.extend(["HTTP_PROXY", "http_proxy"])
+    return any(bool(os.environ.get(k, "").strip()) for k in keys)
+
+
+def _compact_one_line(text: str, max_len: int = 80) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) > max_len:
+        return clean[: max_len - 1] + "…"
+    return clean or "-"
+
+
+# ---------------------------------------------------------------------------
+# Persistent HTTPS Keep-Alive OpenAI-Compatible Client
+# ---------------------------------------------------------------------------
+
+
+class FastLLMClient:
+    """Low-latency OpenAI-compatible chat client reusing a persistent HTTPS connection.
+
+    Never logs or exposes API keys in output or error messages.
+    Falls back transparently to `urllib.request` when proxy env vars are configured.
+    """
+
+    def __init__(self, config: LLMConfig) -> None:
+        self.config = config
+        self.base_url = (config.base_url or "https://api.openai.com/v1").rstrip("/")
+        self.fast_model = config.fast_model
+        self.smart_model = config.smart_model or config.fast_model
+        self.temperature = float(config.temperature)
+        self.timeout_seconds = max(1.0, float(config.timeout_seconds))
+
+        parsed = urllib.parse.urlparse(self.base_url)
+        self._scheme = (parsed.scheme or "https").lower()
+        self._host = parsed.hostname or ""
+        self._port = parsed.port or (443 if self._scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        if base_path.endswith("/chat/completions"):
+            self._endpoint_path = base_path
+        else:
+            self._endpoint_path = f"{base_path}/chat/completions"
+        self._full_url = f"{self._scheme}://{parsed.netloc}{self._endpoint_path}"
+
+        self._lock = threading.Lock()
+        self._conn: Optional[http.client.HTTPConnection] = None
+        self._ssl_context = ssl.create_default_context() if self._scheme == "https" else None
+
+    def is_configured(self) -> bool:
+        if self._host in ("localhost", "127.0.0.1"):
+            return True
+        return bool(self.config.resolve_api_key())
+
+    def _resolve_headers(self) -> Dict[str, str]:
+        api_key = self.config.resolve_api_key()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def _close_conn_locked(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _ensure_conn_locked(self) -> http.client.HTTPConnection:
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._host,
+                    self._port,
+                    timeout=self.timeout_seconds,
+                    context=self._ssl_context,
+                )
+            else:
+                self._conn = http.client.HTTPConnection(
+                    self._host,
+                    self._port,
+                    timeout=self.timeout_seconds,
+                )
+        return self._conn
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_conn_locked()
+
+    def _post_keepalive(self, body_bytes: bytes) -> Tuple[int, bytes]:
+        headers = self._resolve_headers()
+        last_err: Optional[Exception] = None
+        with self._lock:
+            for attempt in range(2):
+                conn = self._ensure_conn_locked()
+                try:
+                    conn.request("POST", self._endpoint_path, body=body_bytes, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    status = int(resp.status)
+                    if resp.will_close:
+                        self._close_conn_locked()
+                    return status, raw
+                except (http.client.HTTPException, OSError) as err:
+                    last_err = err
+                    self._close_conn_locked()
+                    if attempt == 1:
+                        break
+        raise RuntimeError(f"LLM HTTPS request failed ({type(last_err).__name__}: {last_err})")
+
+    def _post_via_urllib(self, body_bytes: bytes) -> Tuple[int, bytes]:
+        headers = self._resolve_headers()
+        req = urllib.request.Request(
+            self._full_url,
+            data=body_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                return int(getattr(resp, "status", 200)), resp.read()
+        except urllib.error.HTTPError as err:
+            raw = err.read() if hasattr(err, "read") else b""
+            return int(err.code), raw
+        except urllib.error.URLError as err:
+            raise RuntimeError(f"LLM proxy request failed ({type(err.reason).__name__})") from None
+
+    def _send_request(self, payload: Dict[str, Any]) -> Tuple[int, bytes]:
+        body_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if _has_proxy_env(self._scheme):
+            return self._post_via_urllib(body_bytes)
+        return self._post_keepalive(body_bytes)
+
+    def chat(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: int = 256,
+        json_mode: bool = True,
+    ) -> Tuple[str, int]:
+        """Send a chat completion request and return `(content_text, elapsed_ms)`."""
+        chosen_model = model or self.fast_model
+        temp = self.temperature if temperature is None else float(temperature)
+        payload: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": messages,
+            "temperature": temp,
+            "max_tokens": int(max_tokens),
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        t0 = time.perf_counter()
+        status, raw = self._send_request(payload)
+
+        # Compatibility fallback: some OpenAI-compatible servers reject response_format=json_object
+        if status == 400 and json_mode:
+            payload.pop("response_format", None)
+            status, raw = self._send_request(payload)
+
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+
+        if status < 200 or status >= 300:
+            snippet = _compact_one_line(raw.decode("utf-8", errors="replace"), 160)
+            raise RuntimeError(f"LLM HTTP {status}: {snippet}")
+
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        choices = data.get("choices") or []
+        if not choices:
+            raise RuntimeError("LLM response missing choices.")
+        message = choices[0].get("message") or {}
+        content = str(message.get("content") or "").strip()
+        return content, elapsed_ms
+
+    def chat_json(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: int = 256,
+    ) -> Tuple[Dict[str, Any], int]:
+        """Call `chat()` and parse a JSON object from the returned content."""
+        content, elapsed_ms = self.chat(
+            messages,
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+        extracted = _extract_json_object(content)
+        parsed = json.loads(extracted)
+        if not isinstance(parsed, dict):
+            raise ValueError("LLM JSON output is not an object.")
+        return parsed, elapsed_ms
+
+
+# ---------------------------------------------------------------------------
+# Battle Plan Sanitizer & Fallback Helper
+# ---------------------------------------------------------------------------
+
+
+def _estimate_skill_score(action: Dict[str, Any]) -> Tuple[int, float, int]:
+    """Score a usable non-end_turn skill for safe fallback selection (higher is better)."""
+    category = str(action.get("category") or "other").lower()
+    desc = str(action.get("description") or "")
+    name = str(action.get("name") or "")
+    cost = action.get("cost") if isinstance(action.get("cost"), dict) else {}
+    cost_ap = int(cost.get("AP", action.get("cost_ap", 0)) or 0)
+
+    cat_priority = {
+        "attack": 4,
+        "magic": 4,
+        "debuff": 2,
+        "support": 2,
+        "heal": 1,
+        "other": 1,
+    }.get(category, 1)
+
+    # Extract largest multiplier or damage number hinted in description
+    est_power = 0.0
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(?:倍|x|×|%|伤害|dmg|威)", desc, flags=re.IGNORECASE):
+        try:
+            val = float(m.group(1))
+            if "%" in m.group(0):
+                val = val / 100.0
+            est_power = max(est_power, val)
+        except ValueError:
+            pass
+    if est_power <= 0.0:
+        nums = [int(n) for n in re.findall(r"\d+", desc) if int(n) < 100000]
+        if nums:
+            est_power = float(max(nums))
+    if any(k in name or k in desc for k in ("弱点", "全体", "必杀", "大伤害", "破防")):
+        est_power += 50.0
+
+    return (cat_priority, est_power, cost_ap)
+
+
+def _pick_default_target(action: Dict[str, Any], state: Dict[str, Any]) -> Optional[str]:
+    valid_targets = list(action.get("valid_targets") or [])
+    if not valid_targets:
+        return None
+    enemies = list(state.get("enemies") or [])
+    alive_enemy_ids = [str(e.get("id")) for e in enemies if int(e.get("hp", 0)) > 0 and e.get("id")]
+    for tid in alive_enemy_ids:
+        if tid in valid_targets:
+            return tid
+    return str(valid_targets[0])
+
+
+def sanitize_battle_steps(
+    raw_steps: Any,
+    battle_state: Dict[str, Any],
+    *,
+    max_plan_steps: int = 6,
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Validate and budget-clamp LLM battle steps; return `(steps, used_fallback)`.
+
+    Hard safety rules:
+    1. Reject unknown, unusable, or 0-remaining-use action_ids.
+    2. Track cumulative resource costs (especially AP) so total cost never exceeds current budget.
+    3. Prevent mindless repetition of the same skill beyond `remaining_uses` (or 1 when unspecified).
+    4. Auto-fill valid `target_id` when required, or force `None` when action takes no single target.
+    5. If all steps are invalid or empty, fall back to the highest estimated damage usable skill + `end_turn`.
+    """
+    actions = list(battle_state.get("available_actions") or [])
+    usable_map: Dict[str, Dict[str, Any]] = {}
+    end_turn_id: Optional[str] = None
+    for act in actions:
+        if not isinstance(act, dict):
+            continue
+        aid = str(act.get("action_id") or "").strip()
+        if not aid:
+            continue
+        rem = act.get("remaining_uses")
+        if act.get("usable") is True and (rem is None or int(rem) > 0):
+            usable_map[aid] = act
+            if aid == "end_turn" or str(act.get("category") or "").lower() == "end_turn":
+                end_turn_id = aid
+
+    resources = dict(battle_state.get("resources") or {})
+    remaining_res: Dict[str, int] = {}
+    for k, v in resources.items():
+        try:
+            remaining_res[str(k)] = int(v)
+        except (TypeError, ValueError):
+            pass
+
+    def _can_afford(act: Dict[str, Any], res_pool: Dict[str, int]) -> bool:
+        cost = act.get("cost") if isinstance(act.get("cost"), dict) else {}
+        for rk, rv in cost.items():
+            try:
+                need = int(rv)
+            except (TypeError, ValueError):
+                continue
+            if rk in res_pool and res_pool[rk] < need:
+                return False
+        return True
+
+    def _deduct(act: Dict[str, Any], res_pool: Dict[str, int]) -> None:
+        cost = act.get("cost") if isinstance(act.get("cost"), dict) else {}
+        for rk, rv in cost.items():
+            try:
+                need = int(rv)
+            except (TypeError, ValueError):
+                continue
+            if rk in res_pool:
+                res_pool[rk] = max(0, res_pool[rk] - need)
+
+    def _make_step(act: Dict[str, Any], requested_target: Optional[str] = None) -> Dict[str, Any]:
+        valid_targets = list(act.get("valid_targets") or [])
+        if valid_targets:
+            tid = requested_target if requested_target in valid_targets else _pick_default_target(act, battle_state)
+        else:
+            tid = None
+        return {"action_id": str(act["action_id"]), "target_id": tid}
+
+    sanitized: List[Dict[str, Any]] = []
+    used_counts: Dict[str, int] = {}
+    step_list = raw_steps if isinstance(raw_steps, list) else []
+
+    for item in step_list:
+        if len(sanitized) >= max(1, int(max_plan_steps)):
+            break
+        if isinstance(item, str):
+            aid = item.strip()
+            req_target = None
+        elif isinstance(item, dict):
+            aid = str(item.get("action_id") or "").strip()
+            req_target = item.get("target_id")
+            req_target = str(req_target).strip() if req_target else None
+        else:
+            continue
+
+        act = usable_map.get(aid)
+        if act is None:
+            continue
+
+        is_end = aid == end_turn_id or str(act.get("category") or "").lower() == "end_turn"
+        if is_end:
+            sanitized.append(_make_step(act, None))
+            break
+
+        rem = act.get("remaining_uses")
+        max_uses_this_turn = int(rem) if rem is not None else 1
+        if used_counts.get(aid, 0) >= max_uses_this_turn:
+            continue
+
+        if not _can_afford(act, remaining_res):
+            continue
+
+        _deduct(act, remaining_res)
+        used_counts[aid] = used_counts.get(aid, 0) + 1
+        sanitized.append(_make_step(act, req_target))
+
+    if sanitized:
+        # If player still hasn't ended turn and no other usable non-end_turn skill is affordable, append end_turn
+        last_aid = sanitized[-1]["action_id"]
+        if end_turn_id and last_aid != end_turn_id and len(sanitized) < max(1, int(max_plan_steps)):
+            any_more_affordable = False
+            for aid, act in usable_map.items():
+                if aid == end_turn_id:
+                    continue
+                rem = act.get("remaining_uses")
+                cap = int(rem) if rem is not None else 1
+                if used_counts.get(aid, 0) < cap and _can_afford(act, remaining_res):
+                    any_more_affordable = True
+                    break
+            if not any_more_affordable:
+                sanitized.append(_make_step(usable_map[end_turn_id], None))
+        return sanitized, False
+
+    # Fallback: pick highest estimated damage affordable skill + end_turn
+    fallback_steps: List[Dict[str, Any]] = []
+    candidates = [
+        act
+        for aid, act in usable_map.items()
+        if aid != end_turn_id and _can_afford(act, remaining_res)
+    ]
+    if candidates:
+        candidates.sort(key=_estimate_skill_score, reverse=True)
+        best = candidates[0]
+        _deduct(best, remaining_res)
+        fallback_steps.append(_make_step(best, None))
+    if end_turn_id and len(fallback_steps) < max(1, int(max_plan_steps)):
+        fallback_steps.append(_make_step(usable_map[end_turn_id], None))
+    return fallback_steps, True
+
+
+def _fallback_pick_card_index(candidates: List[Dict[str, Any]]) -> int:
+    """Heuristic fallback for treasure card picking: event > rarity/new > stats."""
+    if not candidates:
+        return 0
+
+    def _score(cand: Dict[str, Any]) -> Tuple[int, int, int, int]:
+        has_event = 1 if str(cand.get("on_get_event") or "").strip() else 0
+        rare_raw = str(cand.get("rare_type") or "").strip().lower()
+        rare_score = _RARE_RANK.get(rare_raw, 2 if rare_raw not in _NORMAL_RARITY else 1)
+        get_state = str(cand.get("get_state") or "").strip()
+        is_new = 1 if ("新" in get_state or "new" in get_state.lower()) else 0
+        power = int(cand.get("atk", 0) or 0) * 2 + int(cand.get("hp", 0) or 0) // 10 + int(cand.get("star", 0) or 0) * 50
+        return (has_event, rare_score, is_new, power)
+
+    best = max(candidates, key=_score)
+    return int(best.get("index", 0))
+
+
+# ---------------------------------------------------------------------------
+# Companion Runner Core
+# ---------------------------------------------------------------------------
+
+
+class CompanionRunner:
+    """Resident direct-connect companion agent coordinating HUD, LLM, and game service."""
+
+    def __init__(
+        self,
+        service: BattleSessionService,
+        llm: FastLLMClient,
+        config: Optional[AppConfig] = None,
+        *,
+        start_idle: bool = False,
+        poll_interval: float = 0.25,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        log_fn: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        self.service = service
+        self.llm = llm
+        self.config = config or service.config
+        self.poll_interval = max(0.05, float(poll_interval))
+        self._sleep_fn = sleep_fn
+        self._log_fn: Callable[[str], None] = log_fn or (lambda line: print(line, flush=True))
+
+        self.running: bool = not bool(start_idle)
+        self.paused: bool = False
+        self.stopped: bool = False
+
+        self.pending_directive: Optional[str] = None
+        self.pending_fork: Optional[Dict[str, Any]] = None
+        self._active_battle: Optional[Dict[str, Any]] = None
+        self._last_world_phase: str = "idle"
+        self._last_logged_idle_phase: str = ""
+
+    # ---- Logging & Bridge Helpers ----
+
+    def _log(
+        self,
+        event: str,
+        *,
+        llm_ms: int = 0,
+        decision: str = "-",
+        say: str = "-",
+        status: str = "-",
+    ) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = (
+            f"[{ts}] [{event}] llm={int(llm_ms)}ms | "
+            f"决策={_compact_one_line(decision, 72)} | "
+            f"播报={_compact_one_line(say, 60)} | "
+            f"状态={_compact_one_line(status, 48)}"
+        )
+        self._log_fn(line)
+
+    def _sync_bridge_pause(self, paused: bool) -> None:
+        """Silently keep MCPHudBridge inbox paused flag aligned when toggled by voice/text."""
+        bridge = getattr(self.service, "_hud_bridge", None)
+        if bridge is None:
+            return
+        try:
+            if hasattr(bridge, "is_paused") and bool(bridge.is_paused()) == bool(paused):
+                return
+            inbox_path = getattr(bridge, "inbox_path", None)
+            load_fn = getattr(bridge, "_load_inbox", None)
+            if inbox_path is not None and callable(load_fn):
+                inbox = load_fn()
+                inbox["paused"] = bool(paused)
+                inbox["updated_at"] = time.time()
+                from core.mcp_hud_bridge import _atomic_write_json
+
+                _atomic_write_json(inbox_path, inbox)
+        except Exception:
+            pass
+
+    def announce_startup(self, custom_greeting: str = "") -> Dict[str, Any]:
+        """Post initial arrival message to HUD and log startup status."""
+        if custom_greeting.strip():
+            say = custom_greeting.strip()
+        elif not self.running:
+            say = "伴游助手已上线！随时可以找我聊天，喊一声开推我就开始帮你推图。"
+        else:
+            say = "伴游助手已上线，我来陪你一起推图打怪啦！"
+        res = self.service.post_hud_message(
+            text=say,
+            kind="status",
+            title="伴游上线",
+            wait_for_speech="none",
+        )
+        state_lbl = "待机等指令" if not self.running else "自动推进中"
+        self._log("启动报到", llm_ms=0, decision=state_lbl, say=say, status=state_lbl)
+        return res
+
+    # ---- 1. User Message Handling ----
+
+    def _match_fast_control_intent(self, text: str) -> Optional[str]:
+        clean = (text or "").strip().lower()
+        if not clean or len(clean) > 12:
+            return None
+        if any(g in clean for g in _NEGATION_GUARDS):
+            return None
+        norm = clean.strip(_TAIL_STRIP_CHARS)
+        if norm in _FAST_PAUSE_WORDS:
+            return "pause"
+        if norm in _FAST_START_WORDS:
+            return "start"
+        if norm in _FAST_RESUME_WORDS:
+            return "resume"
+        if norm in _FAST_STOP_WORDS:
+            return "stop"
+        return None
+
+    def _execute_fork_choice(
+        self,
+        chosen_opt: Dict[str, Any],
+        *,
+        source_label: str,
+    ) -> Dict[str, Any]:
+        assert self.pending_fork is not None
+        fork_info = self.pending_fork
+        seq = int(fork_info.get("seq", 0))
+        bt = int(chosen_opt.get("branch_type", 0))
+        lbl = str(chosen_opt.get("label") or f"路线{bt}")
+        say = f"好嘞，走{lbl}！"
+        self.pending_fork = None
+
+        if not self.running and not self.paused:
+            self.running = True
+
+        res = self.service.advance_world(
+            action="advance_map",
+            seq=seq,
+            branch_type=bt,
+            say=say,
+            wait_for_speech="finished",
+            fast_forward_max_tiles=15,
+        )
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        next_phase = str(world_after.get("phase") or "-")
+        self._log(
+            "分岔确认",
+            llm_ms=0,
+            decision=f"{source_label} -> branch_type={bt}({lbl})",
+            say=say,
+            status=f"ok={res.get('ok')} -> {next_phase}",
+        )
+        self._drain_world_feedback(res)
+        return {"handled": True, "intent": "fork_choice", "branch_type": bt, "result": res}
+
+    def _drain_world_feedback(self, action_result: Dict[str, Any]) -> None:
+        """Consume any user_messages or hud_paused piggybacked inside an advance_world response."""
+        world_after = action_result.get("world") if isinstance(action_result.get("world"), dict) else {}
+        if not world_after:
+            return
+        if world_after.get("hud_paused"):
+            self.paused = True
+        for umsg in list(world_after.get("user_messages") or []):
+            if self.stopped:
+                break
+            self.handle_user_message(umsg)
+
+    def handle_user_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+        """Classify and immediately respond to a voice/text/button user message."""
+        kind = str(msg.get("kind") or "directive").strip().lower()
+        text = str(msg.get("text") or "").strip()
+
+        # 0. Direct HUD pause/resume button events (0ms)
+        if kind == "pause":
+            self.paused = True
+            self._log("用户暂停", llm_ms=0, decision="pause(按钮)", say="-", status="已暂停")
+            return {"handled": True, "intent": "pause"}
+        if kind == "resume":
+            self.paused = False
+            self.running = True
+            self._log("用户继续", llm_ms=0, decision="resume(按钮)", say="-", status="自动推进中")
+            return {"handled": True, "intent": "resume"}
+
+        # 1. Zero-latency fork confirmation (button click or spoken match)
+        if self.pending_fork is not None:
+            fork_opts: List[Dict[str, Any]] = list(self.pending_fork.get("options") or [])
+            if kind == "fork_choice":
+                req_bt = msg.get("branch_type")
+                chosen = None
+                if req_bt is not None:
+                    for opt in fork_opts:
+                        if int(opt.get("branch_type", -1)) == int(req_bt):
+                            chosen = opt
+                            break
+                if chosen is None:
+                    chosen = match_spoken_fork_choice(text, fork_opts)
+                if chosen is None and fork_opts:
+                    chosen = fork_opts[0]
+                if chosen is not None:
+                    return self._execute_fork_choice(chosen, source_label="HUD点选")
+
+            matched = match_spoken_fork_choice(text, fork_opts)
+            if matched is not None:
+                return self._execute_fork_choice(matched, source_label="语音直认")
+
+        # 2. Zero-latency unambiguous control words
+        fast_intent = self._match_fast_control_intent(text)
+        if fast_intent is not None:
+            return self._apply_user_intent(
+                intent=fast_intent,
+                raw_text=text,
+                reply="",
+                directive="",
+                llm_ms=0,
+            )
+
+        # 3. LLM intent classification + natural spoken reply
+        ctx = {
+            "phase": self._last_world_phase,
+            "running": self.running,
+            "paused": self.paused,
+            "waiting_fork": self.pending_fork is not None,
+            "user_text": text,
+        }
+        messages = [
+            {"role": "system", "content": _INTENT_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+        llm_ms = 0
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.fast_model,
+                max_tokens=160,
+            )
+            intent = str(parsed.get("intent") or "chat").strip().lower()
+            if intent not in ("chat", "start", "pause", "resume", "directive", "stop"):
+                intent = "chat"
+            reply = str(parsed.get("reply") or "").strip()
+            directive = str(parsed.get("directive") or "").strip()
+        except Exception as err:
+            intent = "chat"
+            reply = "收到啦，刚才网络稍微抖了一下，你再说一遍试试~"
+            directive = ""
+            self._log(
+                "消息兜底",
+                llm_ms=llm_ms,
+                decision=f"LLM异常:{type(err).__name__}",
+                say=reply,
+                status=self._mode_status_label(),
+            )
+            self.service.post_hud_message(
+                text=reply,
+                kind="commentary",
+                title="陪玩回复",
+                wait_for_speech="none",
+            )
+            return {"handled": True, "intent": "chat", "reply": reply, "error": str(err)}
+
+        return self._apply_user_intent(
+            intent=intent,
+            raw_text=text,
+            reply=reply,
+            directive=directive,
+            llm_ms=llm_ms,
+        )
+
+    def _mode_status_label(self) -> str:
+        if self.stopped:
+            return "已停止"
+        if self.paused:
+            return "已暂停"
+        if not self.running:
+            return "待机中"
+        if self.pending_fork is not None:
+            return "等待分岔确认"
+        return "自动推进中"
+
+    def _apply_user_intent(
+        self,
+        *,
+        intent: str,
+        raw_text: str,
+        reply: str,
+        directive: str,
+        llm_ms: int,
+    ) -> Dict[str, Any]:
+        if intent == "chat":
+            say = reply or "我在听呢，随时吩咐！"
+            self.service.post_hud_message(
+                text=say,
+                kind="commentary",
+                title="陪玩回复",
+                wait_for_speech="none",
+            )
+            self._log("语音闲聊", llm_ms=llm_ms, decision="chat", say=say, status=self._mode_status_label())
+            return {"handled": True, "intent": "chat", "reply": say}
+
+        if intent in ("start", "resume"):
+            self.running = True
+            self.paused = False
+            self._sync_bridge_pause(False)
+            say = reply or ("收到，立刻开推！" if intent == "start" else "好嘞，继续推进！")
+            self.service.post_hud_message(
+                text=say,
+                kind="status",
+                title="开始推图" if intent == "start" else "继续推图",
+                wait_for_speech="none",
+            )
+            self._log("控制指令", llm_ms=llm_ms, decision=intent, say=say, status=self._mode_status_label())
+            return {"handled": True, "intent": intent, "reply": say}
+
+        if intent == "pause":
+            self.paused = True
+            self._sync_bridge_pause(True)
+            say = reply or "好的，先暂停托管，等你叫我再继续。"
+            self.service.post_hud_message(
+                text=say,
+                kind="status",
+                title="已暂停",
+                wait_for_speech="none",
+            )
+            self._log("控制指令", llm_ms=llm_ms, decision="pause", say=say, status=self._mode_status_label())
+            return {"handled": True, "intent": "pause", "reply": say}
+
+        if intent == "directive":
+            saved = directive or raw_text
+            self.pending_directive = saved
+            say = reply or "收到战术指令，下回合我优先照办！"
+            self.service.post_hud_message(
+                text=say,
+                kind="commentary",
+                title="战术指令",
+                wait_for_speech="none",
+            )
+            self._log(
+                "战术指令",
+                llm_ms=llm_ms,
+                decision=f"directive={saved}",
+                say=say,
+                status=self._mode_status_label(),
+            )
+            return {"handled": True, "intent": "directive", "directive": saved, "reply": say}
+
+        # stop
+        self.stopped = True
+        self.running = False
+        say = reply or "好的，那我先下线休息啦，下次再一起玩！"
+        self.service.post_hud_message(
+            text=say,
+            kind="status",
+            title="伴游结束",
+            wait_for_speech="finished",
+        )
+        self._log("退出伴游", llm_ms=llm_ms, decision="stop", say=say, status="已停止")
+        return {"handled": True, "intent": "stop", "reply": say}
+
+    # ---- 2. Battle Turn Planning ----
+
+    def _build_compact_battle_payload(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        resources = state.get("resources") if isinstance(state.get("resources"), dict) else {}
+        compact_res: Dict[str, Any] = {}
+        for key in ("AP", "max_AP", "combo"):
+            if key in resources:
+                compact_res[key] = resources[key]
+        for k, v in resources.items():
+            if k not in compact_res and v:
+                compact_res[k] = v
+
+        compact_enemies: List[Dict[str, Any]] = []
+        for en in state.get("enemies") or []:
+            if not isinstance(en, dict):
+                continue
+            item: Dict[str, Any] = {
+                "id": en.get("id"),
+                "name": en.get("name"),
+                "hp": en.get("hp"),
+                "max_hp": en.get("max_hp"),
+            }
+            if en.get("shield"):
+                item["shield"] = en["shield"]
+            if en.get("buffs"):
+                item["buffs"] = en["buffs"]
+            if en.get("intent"):
+                item["intent"] = en["intent"]
+            extra = en.get("extra") if isinstance(en.get("extra"), dict) else {}
+            for ek in ("weak_point", "weakness", "race", "enemy_type", "element", "is_boss"):
+                if extra.get(ek):
+                    item[ek] = extra[ek]
+            compact_enemies.append(item)
+
+        compact_allies: List[Dict[str, Any]] = []
+        for al in state.get("allies") or []:
+            if not isinstance(al, dict):
+                continue
+            item = {
+                "name": al.get("name"),
+                "hp": al.get("hp"),
+                "max_hp": al.get("max_hp"),
+            }
+            if al.get("shield"):
+                item["shield"] = al["shield"]
+            if al.get("buffs"):
+                item["buffs"] = al["buffs"]
+            extra = al.get("extra") if isinstance(al.get("extra"), dict) else {}
+            if extra.get("party_bonuses"):
+                item["party_bonuses"] = extra["party_bonuses"]
+            compact_allies.append(item)
+
+        usable_skills: List[Dict[str, Any]] = []
+        for act in state.get("available_actions") or []:
+            if not isinstance(act, dict) or not act.get("usable"):
+                continue
+            rem = act.get("remaining_uses")
+            if rem is not None and int(rem) <= 0:
+                continue
+            cost = act.get("cost") if isinstance(act.get("cost"), dict) else {}
+            sk: Dict[str, Any] = {
+                "action_id": act.get("action_id"),
+                "name": act.get("name"),
+                "cost_ap": int(cost.get("AP", 0) or 0),
+            }
+            if act.get("category"):
+                sk["category"] = act["category"]
+            if rem is not None:
+                sk["remaining_uses"] = int(rem)
+            if act.get("valid_targets"):
+                sk["valid_targets"] = act["valid_targets"]
+            desc = str(act.get("description") or "").strip()
+            if desc:
+                sk["description"] = desc[:80]
+            usable_skills.append(sk)
+
+        payload: Dict[str, Any] = {
+            "turn": int(state.get("turn", 1) or 1),
+            "is_boss": bool(state.get("is_boss_battle", False)),
+            "max_steps": int(self.config.engine.max_plan_steps),
+            "resources": compact_res,
+            "enemies": compact_enemies,
+            "allies": compact_allies,
+            "usable_skills": usable_skills,
+        }
+        extra_ctx = str(state.get("extra_context") or "").strip()
+        if extra_ctx:
+            payload["party_notes"] = extra_ctx[:220]
+        if self.pending_directive:
+            payload["pending_directive"] = self.pending_directive
+        return payload
+
+    def _update_battle_tracker(self, state: Dict[str, Any]) -> None:
+        allies = list(state.get("allies") or [])
+        enemies = list(state.get("enemies") or [])
+        cur_hp = sum(int(a.get("hp", 0) or 0) for a in allies if isinstance(a, dict))
+        max_hp = max(1, sum(int(a.get("max_hp", 0) or 0) for a in allies if isinstance(a, dict)))
+        enemy_name = str(enemies[0].get("name") or "敌人") if enemies and isinstance(enemies[0], dict) else "敌人"
+        is_boss = bool(state.get("is_boss_battle", False))
+        turn = int(state.get("turn", 1) or 1)
+
+        if self._active_battle is None:
+            self._active_battle = {
+                "enemy_name": enemy_name,
+                "is_boss": is_boss,
+                "start_hp": cur_hp,
+                "min_hp": cur_hp,
+                "last_hp": cur_hp,
+                "max_hp": max_hp,
+                "turns": turn,
+            }
+        else:
+            self._active_battle["enemy_name"] = enemy_name or self._active_battle.get("enemy_name", "敌人")
+            self._active_battle["is_boss"] = bool(self._active_battle.get("is_boss")) or is_boss
+            self._active_battle["last_hp"] = cur_hp
+            self._active_battle["min_hp"] = min(int(self._active_battle.get("min_hp", cur_hp)), cur_hp)
+            self._active_battle["max_hp"] = max(int(self._active_battle.get("max_hp", 1)), max_hp)
+            self._active_battle["turns"] = max(int(self._active_battle.get("turns", 1)), turn)
+
+    def plan_battle_turn(self, battle_state: Dict[str, Any]) -> Dict[str, Any]:
+        """Plan and execute a single battle turn with hard AP/skill safety validation."""
+        self._update_battle_tracker(battle_state)
+        compact = self._build_compact_battle_payload(battle_state)
+        is_boss = bool(compact["is_boss"])
+        chosen_model = self.llm.smart_model if is_boss else self.llm.fast_model
+
+        messages = [
+            {"role": "system", "content": _BATTLE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(compact, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        raw_steps: Any = []
+        say = ""
+        llm_error: Optional[str] = None
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=chosen_model,
+                max_tokens=220,
+            )
+            raw_steps = parsed.get("steps") or []
+            say = str(parsed.get("say") or "").strip()
+        except Exception as err:
+            llm_error = f"{type(err).__name__}: {err}"
+
+        steps, used_fallback = sanitize_battle_steps(
+            raw_steps,
+            battle_state,
+            max_plan_steps=self.config.engine.max_plan_steps,
+        )
+
+        if not steps:
+            self._log(
+                "战斗无动作",
+                llm_ms=llm_ms,
+                decision="无可用动作",
+                say="-",
+                status=f"T{compact['turn']}",
+            )
+            return {"ok": False, "steps": [], "used_fallback": used_fallback, "error": llm_error}
+
+        if not say:
+            first_id = steps[0]["action_id"]
+            if used_fallback:
+                say = "先打一轮主力技能压血线！" if first_id != "end_turn" else "这回合AP用完了，直接过回合。"
+            else:
+                say = f"第{compact['turn']}回合直接连招出手！"
+
+        exec_res = self.service.execute_turn_plan(
+            steps=steps,
+            reasoning=say,
+            wait_for_speech="started",
+            compact=True,
+        )
+
+        if self.pending_directive and exec_res.get("steps_executed", 0) > 0:
+            self.pending_directive = None
+
+        step_chain = "->".join(s["action_id"] for s in steps)
+        tag = "兜底" if used_fallback else ("BOSS" if is_boss else "连招")
+        self._log(
+            f"战斗T{compact['turn']}",
+            llm_ms=llm_ms,
+            decision=f"[{tag}] {step_chain}",
+            say=say,
+            status=f"执行{exec_res.get('steps_executed', 0)}/{len(steps)}步 model={chosen_model}",
+        )
+
+        # Handle any user messages piggybacked on execute_turn_plan response
+        for umsg in list(exec_res.get("user_messages") or []):
+            self.handle_user_message(umsg)
+        if exec_res.get("hud_paused"):
+            self.paused = True
+
+        return {
+            "ok": bool(exec_res.get("ok")),
+            "steps": steps,
+            "say": say,
+            "used_fallback": used_fallback,
+            "llm_ms": llm_ms,
+            "model": chosen_model,
+            "result": exec_res,
+        }
+
+    # ---- 3. Map Fork Advisor (NEVER auto-picks) ----
+
+    def advise_map_fork(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        """Recommend a map fork route and wait for explicit player confirmation."""
+        ms = world.get("map") if isinstance(world.get("map"), dict) else {}
+        selectable = [s for s in (ms.get("selectable") or []) if isinstance(s, dict)]
+        seq = int(ms.get("seq", 0) or 0)
+        if len(selectable) < 2:
+            return {"ok": False, "skipped": True, "reason": "not_a_fork"}
+
+        bt_set = {int(s.get("branch_type", i)) for i, s in enumerate(selectable)}
+        if (
+            self.pending_fork is not None
+            and int(self.pending_fork.get("seq", -1)) == seq
+            and self.pending_fork.get("branch_types") == bt_set
+        ):
+            return {"ok": True, "waiting": True, "seq": seq}
+
+        compact_opts: List[Dict[str, Any]] = []
+        for idx, opt in enumerate(selectable):
+            compact_opts.append(
+                {
+                    "index": int(opt.get("index", idx)),
+                    "branch_type": int(opt.get("branch_type", idx)),
+                    "label": str(opt.get("label") or opt.get("desc") or f"路线{idx + 1}"),
+                    "desc": str(opt.get("desc") or "")[:60],
+                    "story": str(opt.get("story") or "")[:60],
+                    "next_node_type": str(opt.get("next_node_type") or ""),
+                }
+            )
+
+        ctx = {
+            "quest_name": str(ms.get("quest_name") or ""),
+            "place_name": str(ms.get("place_name") or ""),
+            "party_hp": int(ms.get("party_hp", 0) or 0),
+            "party_max_hp": int(ms.get("party_max_hp", 0) or 0),
+            "options": compact_opts,
+        }
+        messages = [
+            {"role": "system", "content": _FORK_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        rec_raw_idx: Optional[int] = None
+        reason = ""
+        say = ""
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.fast_model,
+                max_tokens=160,
+            )
+            if parsed.get("recommended_index") is not None:
+                rec_raw_idx = int(parsed["recommended_index"])
+            reason = str(parsed.get("reason") or "").strip()[:20]
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            pass
+
+        # Resolve recommended option cleanly by matching `index` field or positional index
+        rec_pos = 0
+        if rec_raw_idx is not None:
+            matched_pos = next(
+                (i for i, o in enumerate(compact_opts) if int(o["index"]) == rec_raw_idx),
+                None,
+            )
+            if matched_pos is not None:
+                rec_pos = matched_pos
+            elif 0 <= rec_raw_idx < len(compact_opts):
+                rec_pos = rec_raw_idx
+
+        rec_opt = compact_opts[rec_pos]
+        if not reason:
+            reason = "路线收益更稳妥"
+        if not say:
+            say = f"前面有岔路，我推荐走{rec_opt['label']}，{reason}，听我的吗？"
+
+        # Place recommended option first for HUD button emphasis
+        ordered_opts: List[Dict[str, Any]] = [
+            {
+                "index": rec_opt["index"],
+                "branch_type": rec_opt["branch_type"],
+                "label": rec_opt["label"],
+                "kind": "map_fork",
+                "recommended": True,
+                "reason": reason,
+            }
+        ]
+        for i, opt in enumerate(compact_opts):
+            if i == rec_pos:
+                continue
+            ordered_opts.append(
+                {
+                    "index": opt["index"],
+                    "branch_type": opt["branch_type"],
+                    "label": opt["label"],
+                    "kind": "map_fork",
+                    "recommended": False,
+                }
+            )
+
+        post_res = self.service.post_hud_message(
+            text=say,
+            kind="fork",
+            title="路线确认",
+            fork_options=ordered_opts,
+            wait_for_speech="finished",
+        )
+        self.pending_fork = {
+            "seq": seq,
+            "quest_name": ctx["quest_name"],
+            "options": ordered_opts,
+            "branch_types": bt_set,
+        }
+        self._log(
+            "分岔建议",
+            llm_ms=llm_ms,
+            decision=f"推荐 branch_type={rec_opt['branch_type']}({rec_opt['label']}) | {reason}",
+            say=say,
+            status="等待玩家确认",
+        )
+        return {
+            "ok": True,
+            "waiting": True,
+            "seq": seq,
+            "recommended": ordered_opts[0],
+            "fork_options": ordered_opts,
+            "say": say,
+            "llm_ms": llm_ms,
+            "post_result": post_res,
+        }
+
+    # ---- 4. Treasure Card Selection (Direct Pick + Speak Reason) ----
+
+    def pick_treasure_card(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        """Pick the best treasure card immediately (including rare/event chests) and explain why."""
+        cs = world.get("card_select") if isinstance(world.get("card_select"), dict) else {}
+        candidates = [c for c in (cs.get("candidates") or []) if isinstance(c, dict)]
+        seq = int(cs.get("seq", 0) or 0)
+        if not candidates:
+            return {"ok": False, "error": "no_candidates"}
+
+        valid_indices = [int(c.get("index", i)) for i, c in enumerate(candidates)]
+        compact_cands: List[Dict[str, Any]] = []
+        for i, c in enumerate(candidates):
+            skills_brief = []
+            for sk in list(c.get("skills") or [])[:3]:
+                if isinstance(sk, dict):
+                    skills_brief.append(
+                        f"{sk.get('name', '')}({sk.get('cost_ap', 0)}AP:{str(sk.get('desc') or '')[:24]})"
+                    )
+            compact_cands.append(
+                {
+                    "index": int(c.get("index", i)),
+                    "name": str(c.get("name") or f"卡牌{i + 1}"),
+                    "type": str(c.get("card_type") or ""),
+                    "rare": str(c.get("rare_type") or "Normal"),
+                    "state": str(c.get("get_state") or ""),
+                    "star": int(c.get("star", 0) or 0),
+                    "hp": int(c.get("hp", 0) or 0),
+                    "atk": int(c.get("atk", 0) or 0),
+                    "element": str(c.get("element") or ""),
+                    "on_get_event": str(c.get("on_get_event") or ""),
+                    "skills": skills_brief,
+                }
+            )
+
+        party_brief = [
+            f"{p.get('name', '')}(ATK{p.get('atk', 0)}/★{p.get('star', 0)})"
+            for p in list(cs.get("party_cards") or [])[:8]
+            if isinstance(p, dict)
+        ]
+        ctx = {
+            "remaining_picks": int(cs.get("remaining_picks", 1) or 1),
+            "total_picks": int(cs.get("total_picks", 1) or 1),
+            "is_rare_or_event": bool(cs.get("is_rare_or_event_chest", False)),
+            "party_cards": party_brief,
+            "candidates": compact_cands,
+        }
+        messages = [
+            {"role": "system", "content": _CARD_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        pick_idx: Optional[int] = None
+        say = ""
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.fast_model,
+                max_tokens=150,
+            )
+            if parsed.get("pick_index") is not None:
+                cand_idx = int(parsed["pick_index"])
+                if cand_idx in valid_indices:
+                    pick_idx = cand_idx
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            pass
+
+        used_fallback = False
+        if pick_idx is None:
+            pick_idx = _fallback_pick_card_index(candidates)
+            used_fallback = True
+
+        chosen = next((c for c in compact_cands if c["index"] == pick_idx), compact_cands[0])
+        if not say:
+            if chosen["on_get_event"]:
+                say = f"拿{chosen['name']}，能触发{chosen['on_get_event']}事件太赚了！"
+            else:
+                say = f"直接拿{chosen['name']}，面板和技能对当前阵容最实用！"
+
+        res = self.service.advance_world(
+            action="pick_card",
+            seq=seq,
+            pick_index=pick_idx,
+            say=say,
+            wait_for_speech="finished",
+            fast_forward_max_tiles=15,
+        )
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        tag = "兜底选卡" if used_fallback else "宝箱选卡"
+        self._log(
+            tag,
+            llm_ms=llm_ms,
+            decision=f"pick_index={pick_idx}({chosen['name']})",
+            say=say,
+            status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')}",
+        )
+        self._drain_world_feedback(res)
+        return {
+            "ok": bool(res.get("ok")),
+            "pick_index": pick_idx,
+            "chosen": chosen,
+            "say": say,
+            "used_fallback": used_fallback,
+            "llm_ms": llm_ms,
+            "result": res,
+        }
+
+    # ---- 5. Pre-battle, Linear Map & Post-battle Review ----
+
+    def _start_pre_battle(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        bi = world.get("battle_info") if isinstance(world.get("battle_info"), dict) else {}
+        seq = int(bi.get("seq", 0) or 0)
+        enemy_name = str(bi.get("enemy_name") or "敌人")
+        is_boss = bool(bi.get("is_boss", False))
+        weak = str(bi.get("weak_point") or "").strip()
+        party_hp = int(bi.get("party_hp", 0) or 0)
+        party_max_hp = max(1, int(bi.get("party_max_hp", 1) or 1))
+
+        self._active_battle = {
+            "enemy_name": enemy_name,
+            "is_boss": is_boss,
+            "start_hp": party_hp,
+            "min_hp": party_hp,
+            "last_hp": party_hp,
+            "max_hp": party_max_hp,
+            "turns": 1,
+        }
+
+        weak_hint = f"，弱点是{weak}" if weak else ""
+        if is_boss:
+            say = f"前方BOSS{enemy_name}{weak_hint}，打起精神准备开战！"
+        else:
+            say = f"遇到{enemy_name}{weak_hint}，直接开打拿下！"
+
+        res = self.service.advance_world(
+            action="start_battle",
+            seq=seq,
+            say=say,
+            wait_for_speech="finished",
+            wait_seconds=6.0,
+        )
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        self._log(
+            "战前开打",
+            llm_ms=0,
+            decision=f"start_battle seq={seq} ({enemy_name})",
+            say=say,
+            status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')}",
+        )
+        self._drain_world_feedback(res)
+        return res
+
+    def _advance_linear_map(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        ms = world.get("map") if isinstance(world.get("map"), dict) else {}
+        quest_name = str(ms.get("quest_name") or "")
+        res = self.service.advance_world(
+            action="fast_forward",
+            auto_result=True,
+            auto_skip_summary=True,
+            fast_forward_max_tiles=15,
+            wait_for_speech="none",
+        )
+        cnt = int(res.get("fast_forward_count", 0) or 0)
+        stop_reason = str(res.get("fast_forward_stop_reason") or "-")
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        self._log(
+            "直线推图",
+            llm_ms=0,
+            decision=f"fast_forward {cnt}格 ({quest_name})",
+            say="-",
+            status=f"停在 {world_after.get('phase', '-')} ({stop_reason})",
+        )
+        self._drain_world_feedback(res)
+        return res
+
+    def _maybe_post_battle_review(self, world: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Post a single concise review ONLY on BOSS victory or >25% HP loss."""
+        tracker = self._active_battle
+        self._active_battle = None
+        if not tracker:
+            return None
+
+        # Refresh final HP from map/battle_info if available, else use tracked last_hp
+        end_hp = int(tracker.get("last_hp", 0))
+        max_hp = max(1, int(tracker.get("max_hp", 1)))
+        if isinstance(world.get("map"), dict) and world["map"].get("party_max_hp"):
+            end_hp = int(world["map"].get("party_hp", end_hp))
+            max_hp = max(max_hp, int(world["map"].get("party_max_hp", max_hp)))
+        elif isinstance(world.get("battle_info"), dict) and world["battle_info"].get("party_max_hp"):
+            end_hp = int(world["battle_info"].get("party_hp", end_hp))
+            max_hp = max(max_hp, int(world["battle_info"].get("party_max_hp", max_hp)))
+
+        start_hp = int(tracker.get("start_hp", end_hp))
+        min_hp = min(int(tracker.get("min_hp", end_hp)), end_hp)
+        loss_ratio = max(0.0, (start_hp - min_hp) / max(1, max_hp))
+        is_boss = bool(tracker.get("is_boss", False))
+        br = world.get("battle_result") if isinstance(world.get("battle_result"), dict) else {}
+        if br.get("is_boss"):
+            is_boss = True
+
+        if not is_boss and loss_ratio <= 0.25:
+            return None
+
+        enemy_name = str(br.get("enemy_name") or tracker.get("enemy_name") or "强敌")
+        ctx = {
+            "enemy_name": enemy_name,
+            "is_boss": is_boss,
+            "turns": int(tracker.get("turns", 1)),
+            "hp_loss_pct": int(round(loss_ratio * 100)),
+            "remaining_hp": end_hp,
+            "max_hp": max_hp,
+            "overkill_pct": int(br.get("overkill_pct", 0) or 0),
+        }
+        messages = [
+            {"role": "system", "content": _REVIEW_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        say = ""
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.fast_model,
+                max_tokens=100,
+            )
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            pass
+
+        if not say:
+            if is_boss:
+                say = f"漂亮，{enemy_name}拿下啦，接下来注意稳住血线！"
+            else:
+                say = f"刚才打{enemy_name}掉了{ctx['hp_loss_pct']}%血，后面记得留点恢复或减伤。"
+
+        res = self.service.post_hud_message(
+            text=say,
+            kind="review",
+            title="战后复盘",
+            wait_for_speech="none",
+        )
+        self._log(
+            "战后复盘",
+            llm_ms=llm_ms,
+            decision=f"boss={is_boss} loss={ctx['hp_loss_pct']}%",
+            say=say,
+            status="已播报",
+        )
+        return res
+
+    # ---- 6. Main Loop Step & Forever Runner ----
+
+    def step_once(self) -> Dict[str, Any]:
+        """Execute one reactive tick of the companion runner."""
+        # 1. Always drain user inbox first for immediate chat / pause / fork confirmation
+        poll_res = self.service.poll_hud_messages(wait_seconds=0.0, mark_read=True)
+        msgs = list(poll_res.get("messages") or [])
+        had_resume_or_start = False
+        for msg in msgs:
+            out = self.handle_user_message(msg)
+            if out.get("intent") in ("start", "resume"):
+                had_resume_or_start = True
+            if self.stopped:
+                return {"action": "stopped"}
+            if out.get("intent") == "fork_choice":
+                return {"action": "fork_choice", "detail": out}
+
+        if poll_res.get("paused") and not had_resume_or_start:
+            self.paused = True
+
+        if self.stopped:
+            return {"action": "stopped"}
+
+        if self.paused:
+            return {"action": "paused"}
+
+        if not self.running:
+            return {"action": "idle_waiting"}
+
+        # 2. Observe current game world
+        world = self.service.observe_world(compact=True, wait_seconds=0.0, consume_inbox=True)
+        inline_msgs = list(world.get("user_messages") or [])
+        if inline_msgs:
+            for msg in inline_msgs:
+                out = self.handle_user_message(msg)
+                if self.stopped:
+                    return {"action": "stopped"}
+                if out.get("intent") == "fork_choice":
+                    return {"action": "fork_choice", "detail": out}
+            if self.paused or not self.running:
+                return {"action": "paused" if self.paused else "idle_waiting"}
+
+        if world.get("hud_paused"):
+            self.paused = True
+            return {"action": "paused"}
+
+        if not world.get("ok"):
+            self._log(
+                "观测异常",
+                llm_ms=0,
+                decision="-",
+                say="-",
+                status=str(world.get("error") or "observe_failed"),
+            )
+            return {"action": "error", "error": world.get("error")}
+
+        phase = str(world.get("phase") or "idle")
+        self._last_world_phase = phase
+
+        # Clear stale pending_fork if player manually left the fork screen
+        if self.pending_fork is not None and phase != "quest_map_fork":
+            self.pending_fork = None
+
+        # Post-battle review hook when exiting battle into a settled non-animating phase
+        if self._active_battle is not None and phase not in ("battle", "animating"):
+            self._maybe_post_battle_review(world)
+
+        if phase == "battle":
+            self._last_logged_idle_phase = ""
+            detail = self.plan_battle_turn(world.get("state") or {})
+            return {"action": "battle_turn", "detail": detail}
+
+        if phase == "quest_map_fork":
+            self._last_logged_idle_phase = ""
+            detail = self.advise_map_fork(world)
+            return {"action": "map_fork", "detail": detail}
+
+        if phase == "card_select":
+            self._last_logged_idle_phase = ""
+            detail = self.pick_treasure_card(world)
+            return {"action": "pick_card", "detail": detail}
+
+        if phase == "quest_map":
+            self._last_logged_idle_phase = ""
+            detail = self._advance_linear_map(world)
+            return {"action": "fast_forward", "detail": detail}
+
+        if phase == "battle_info":
+            self._last_logged_idle_phase = ""
+            detail = self._start_pre_battle(world)
+            return {"action": "start_battle", "detail": detail}
+
+        if phase == "battle_result":
+            self._last_logged_idle_phase = ""
+            detail = self.service.advance_world(
+                action="set_auto_result",
+                auto_result=True,
+                wait_seconds=0.5,
+                wait_for_speech="none",
+            )
+            return {"action": "battle_result", "detail": detail}
+
+        if phase != self._last_logged_idle_phase:
+            self._last_logged_idle_phase = phase
+            self._log("等待画面", llm_ms=0, decision="-", say="-", status=f"phase={phase}")
+        return {"action": phase}
+
+    def run_forever(self, *, max_ticks: Optional[int] = None) -> int:
+        """Run the resident companion loop until stopped by user or KeyboardInterrupt."""
+        ticks = 0
+        try:
+            while not self.stopped:
+                res = self.step_once()
+                ticks += 1
+                if max_ticks is not None and ticks >= max_ticks:
+                    break
+                if self.stopped:
+                    break
+                act = res.get("action")
+                if act in ("idle_waiting", "paused", "idle", "animating", "error") or (
+                    act == "map_fork" and (res.get("detail") or {}).get("waiting")
+                ):
+                    self._sleep_fn(self.poll_interval)
+        except KeyboardInterrupt:
+            self._log("手动中断", llm_ms=0, decision="KeyboardInterrupt", say="-", status="优雅退出")
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m core.companion_runner",
+        description="AutoRPG-Agent low-latency local companion runner.",
+    )
+    parser.add_argument(
+        "--adapter",
+        default="rance10",
+        choices=("rance10", "mock_rpg", "bridge", "rpgmaker", "dcss"),
+        help="Target game adapter (default: rance10).",
+    )
+    parser.add_argument(
+        "--game-dir",
+        default=None,
+        help="Game installation directory (e.g. Rance 10 folder).",
+    )
+    parser.add_argument(
+        "--bridge-dir",
+        default="./bridge_io",
+        help="Bridge directory when --game-dir is not set.",
+    )
+    parser.add_argument(
+        "--config",
+        default="config.yaml",
+        help="Path to config.yaml (default: config.yaml).",
+    )
+    parser.add_argument(
+        "--start-idle",
+        action="store_true",
+        help="Announce arrival and stay idle until the player says start/go.",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.25,
+        help="Loop polling interval in seconds (default: 0.25).",
+    )
+    parser.add_argument(
+        "--greeting",
+        default="",
+        help="Optional custom startup greeting.",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    cfg_path = Path(args.config)
+    cfg = load_config(cfg_path) if cfg_path.exists() else AppConfig()
+
+    llm = FastLLMClient(cfg.llm)
+    if not llm.is_configured():
+        print(
+            "[ERROR] LLM API key is not configured. Check config.yaml or the configured api_key_env.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
+    service = BattleSessionService(config=cfg, allow_world_actions=True)
+    attach_res = service.attach_game(
+        adapter=args.adapter,
+        game_dir=args.game_dir,
+        bridge_dir=args.bridge_dir,
+    )
+    if not attach_res.get("ok"):
+        print(f"[ERROR] Failed to attach game: {attach_res.get('error')}", file=sys.stderr, flush=True)
+        llm.close()
+        return 1
+
+    runner = CompanionRunner(
+        service=service,
+        llm=llm,
+        config=cfg,
+        start_idle=bool(args.start_idle),
+        poll_interval=args.poll_interval,
+    )
+    try:
+        runner._log(
+            "引擎就绪",
+            llm_ms=0,
+            decision=f"adapter={args.adapter} fast={llm.fast_model} smart={llm.smart_model}",
+            say="-",
+            status=f"host={llm._host} start_idle={bool(args.start_idle)}",
+        )
+        runner.announce_startup(custom_greeting=args.greeting)
+        return runner.run_forever()
+    finally:
+        llm.close()
+        service.detach_game()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

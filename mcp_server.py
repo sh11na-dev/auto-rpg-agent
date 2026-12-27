@@ -141,9 +141,10 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
     @server.tool(
         name="observe_world",
         description=(
-            "Observe the current live game phase across battle, pre-battle briefing (battle_info), "
-            "treasure card selection (card_select, auto-annotated with `is_rare_or_event_chest` and "
-            "`recommended_policy`), quest map routes (quest_map / quest_map_fork), and battle result."
+            "Observe the current live game phase across battle, treasure card selection (card_select), "
+            "pre-battle briefing (battle_info), dialog choices (dialog_choice), CP bonus setup (cp_select), "
+            "title screen (title), quest map routes (quest_map / quest_map_fork), and battle result, "
+            "plus optional `save_slots` summary when exposed by the adapter."
         ),
     )
     def observe_world(
@@ -155,12 +156,13 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
     @server.tool(
         name="advance_world",
         description=(
-            "Execute a non-battle dungeon action in ONE atomic call: optional HUD voice announcement "
+            "Execute a non-battle dungeon or campaign action in ONE atomic call: optional HUD voice announcement "
             "(`say`, `say_kind`) -> wait for speech (`wait_for_speech`: 'finished' | 'started' | 'none') "
             "-> execute action ('start_battle', 'advance_map', 'pick_card', 'apply_party_ops', "
-            "'set_auto_result', or 'fast_forward') -> optionally auto-advance consecutive single-path "
-            "`quest_map` tiles (`fast_forward_max_tiles > 0`), stopping immediately on any fork, battle, "
-            "card_select, pause, or incoming user message."
+            "'set_auto_result', 'fast_forward', 'title_action', 'cp_select', 'dialog_choice', "
+            "'save_game', 'load_game', 'refresh_saves', or 'set_auto_skip_unread') -> optionally auto-advance "
+            "consecutive single-path `quest_map` tiles (`fast_forward_max_tiles > 0`). "
+            "Note: `save_game` and `load_game` strictly require `confirmed=True` and `slot >= 0`."
         ),
     )
     def advance_world(
@@ -177,6 +179,13 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         wait_for_speech: str = "finished",
         speech_timeout: float = 6.0,
         fast_forward_max_tiles: int = 0,
+        title_action: Optional[str] = None,
+        toggle_indices: Optional[List[int]] = None,
+        confirm: bool = True,
+        option_index: int = 0,
+        slot: int = -1,
+        confirmed: bool = False,
+        auto_skip_unread: Optional[bool] = None,
     ) -> Dict[str, Any]:
         return svc.advance_world(
             action=action,
@@ -192,6 +201,13 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             wait_for_speech=wait_for_speech,
             speech_timeout=speech_timeout,
             fast_forward_max_tiles=fast_forward_max_tiles,
+            title_action=title_action,
+            toggle_indices=toggle_indices,
+            confirm=confirm,
+            option_index=option_index,
+            slot=slot,
+            confirmed=confirmed,
+            auto_skip_unread=auto_skip_unread,
         )
 
     @server.tool(

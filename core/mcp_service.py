@@ -25,8 +25,18 @@ from core.window_utils import BorderlessWindowController
 
 _NORMAL_RARITY_LABELS = frozenset({"", "normal", "0", "通常", "common", "普通"})
 _STABLE_NON_BATTLE_PHASES = frozenset(
-    {"card_select", "quest_map", "quest_map_fork", "battle_info", "battle_result"}
+    {
+        "card_select",
+        "quest_map",
+        "quest_map_fork",
+        "battle_info",
+        "battle_result",
+        "dialog_choice",
+        "cp_select",
+        "title",
+    }
 )
+_VALID_TITLE_ACTIONS = frozenset({"new_game", "chapter1", "load_menu", "chapter2"})
 
 
 def _annotate_card_select(cs: Dict[str, Any]) -> Dict[str, Any]:
@@ -221,6 +231,11 @@ class BattleSessionService:
         if self._hud_bridge is None:
             return
         phase = str(world.get("phase") or "idle")
+        existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
+        has_save_confirm = any(
+            isinstance(o, dict) and str(o.get("kind") or "").strip().lower() == "save_confirm"
+            for o in existing_opts
+        )
         if phase == "battle" and isinstance(world.get("state"), dict):
             st = world["state"]
             res = st.get("resources") or {}
@@ -230,34 +245,51 @@ class BattleSessionService:
             hp_s = f"HP {allies[0].get('hp')}/{allies[0].get('max_hp')}" if allies else ""
             en_s = f"{enemies[0].get('name')}({enemies[0].get('hp')})" if enemies else ""
             line = " · ".join(p for p in [f"T{st.get('turn', 1)}", ap_s, hp_s, en_s] if p)
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
         elif phase == "battle_info" and isinstance(world.get("battle_info"), dict):
             bi = world["battle_info"]
             line = f"战前准备 · {bi.get('enemy_name', '')} ({bi.get('hp', 0)} HP)"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+        elif phase == "dialog_choice" and isinstance(world.get("dialog"), dict):
+            ds = world["dialog"]
+            dkind = str(ds.get("kind") or "对话")
+            dcount = len(ds.get("options") or [])
+            line = f"剧情选项 · {dkind} ({dcount} 项)"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+        elif phase == "cp_select" and isinstance(world.get("cp_state"), dict):
+            cp = world["cp_state"]
+            line = f"周目CP选择 · 可用 {cp.get('avail_points', 0)} CP"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+        elif phase == "title":
+            self._hud_bridge.update_status(
+                phase=phase,
+                status_line="标题界面 · 等待建档或读档确认",
+                clear_fork=False,
+            )
         elif phase == "quest_map_fork" and isinstance(world.get("map"), dict):
             ms = world["map"]
             sels = list(ms.get("selectable") or [])
             line = f"岔路等待选路 · {ms.get('quest_name', '')} ({len(sels)} 条路)"
-            # Preserve agent-authored recommendation metadata if already posted for the same fork
-            existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
-            existing_bts = {int(o.get("branch_type", -1)) for o in existing_opts if isinstance(o, dict)}
-            new_bts = {int(o.get("branch_type", -1)) for o in sels if isinstance(o, dict)}
-            has_rec_meta = any(
-                isinstance(o, dict) and ("recommended" in o or o.get("reason"))
-                for o in existing_opts
-            )
-            self._hud_bridge.update_status(
-                phase=phase,
-                status_line=line,
-                fork_options=None if (has_rec_meta and existing_bts == new_bts and bool(new_bts)) else sels,
-            )
+            # Preserve agent-authored recommendation metadata or pending save confirm
+            if has_save_confirm:
+                self._hud_bridge.update_status(phase=phase, status_line=line)
+            else:
+                existing_bts = {int(o.get("branch_type", -1)) for o in existing_opts if isinstance(o, dict)}
+                new_bts = {int(o.get("branch_type", -1)) for o in sels if isinstance(o, dict)}
+                has_rec_meta = any(
+                    isinstance(o, dict) and ("recommended" in o or o.get("reason"))
+                    for o in existing_opts
+                )
+                self._hud_bridge.update_status(
+                    phase=phase,
+                    status_line=line,
+                    fork_options=None if (has_rec_meta and existing_bts == new_bts and bool(new_bts)) else sels,
+                )
         elif phase == "quest_map" and isinstance(world.get("map"), dict):
             ms = world["map"]
             line = f"推图中 · {ms.get('quest_name', '')} · HP {ms.get('party_hp', '?')}/{ms.get('party_max_hp', '?')}"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=True)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
         elif phase == "card_select":
-            existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
             has_card_opts = any(
                 isinstance(o, dict) and str(o.get("kind") or "") == "card_select"
                 for o in existing_opts
@@ -265,7 +297,7 @@ class BattleSessionService:
             self._hud_bridge.update_status(
                 phase=phase,
                 status_line="宝箱选卡中...",
-                clear_fork=not has_card_opts,
+                clear_fork=not (has_card_opts or has_save_confirm),
             )
 
     def post_hud_message(
@@ -549,13 +581,69 @@ class BattleSessionService:
             self._sleep_fn(poll_seconds)
         return world
 
+    @staticmethod
+    def _normalize_save_slots(slots_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize save_slots entries while preserving both adapter native & canonical keys."""
+        out = dict(slots_data)
+        norm_slots: List[Dict[str, Any]] = []
+        for s in list(slots_data.get("slots") or []):
+            if not isinstance(s, dict):
+                continue
+            item = dict(s)
+            slot_num = item.get("slot") if item.get("slot") is not None else item.get("slot_index")
+            if slot_num is not None and not isinstance(slot_num, bool):
+                try:
+                    s_int = int(slot_num)
+                    item["slot"] = s_int
+                    item["slot_index"] = s_int
+                except (TypeError, ValueError):
+                    pass
+            title_val = str(item.get("title") or item.get("title_or_comment") or "")
+            item["title"] = title_val
+            item["title_or_comment"] = title_val
+            norm_slots.append(item)
+        out["slots"] = norm_slots
+        return out
+
+    @staticmethod
+    def _normalize_cp_state(cp_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Normalize cp_state options so both `selected`/`is_selected` and `enabled`/`is_enabled` work."""
+        out = dict(cp_data)
+        active = bool(out.get("awaiting_cp") or out.get("active"))
+        out["awaiting_cp"] = active
+        out["active"] = active
+        norm_opts: List[Dict[str, Any]] = []
+        for opt in list(cp_data.get("options") or []):
+            if not isinstance(opt, dict):
+                continue
+            item = dict(opt)
+            sel = bool(item["is_selected"] if "is_selected" in item else item.get("selected", False))
+            ena = bool(item["is_enabled"] if "is_enabled" in item else item.get("enabled", True))
+            item["selected"] = sel
+            item["is_selected"] = sel
+            item["enabled"] = ena
+            item["is_enabled"] = ena
+            norm_opts.append(item)
+        out["options"] = norm_opts
+        return out
+
+    def _attach_save_slots(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Attach save slot metadata summary when adapter exposes `read_save_slots()`."""
+        if self._adapter is None:
+            return payload
+        read_slots = getattr(self._adapter, "read_save_slots", None)
+        slots_data = read_slots() if callable(read_slots) else None
+        if isinstance(slots_data, dict) and slots_data:
+            payload["save_slots"] = self._normalize_save_slots(slots_data)
+        return payload
+
     def observe_world(
         self,
         compact: bool = True,
         wait_seconds: float = 0.0,
         consume_inbox: bool = True,
     ) -> Dict[str, Any]:
-        """Unified observation across battle, pre-battle info, card select, quest map, and battle result."""
+        """Unified observation across battle, card select, battle info, dialog, CP, title, quest map, and result."""
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
 
@@ -564,13 +652,28 @@ class BattleSessionService:
             if self._adapter.is_in_battle():
                 raw_state = self._adapter.read_state()
                 enriched = self._merge_and_enrich(raw_state)
-                res = {
+                res: Dict[str, Any] = {
                     "ok": True,
                     "phase": "battle",
                     "in_battle": True,
                     "supports_turn_plan": self._adapter.supports_turn_plan(),
                     "state": enriched.to_prompt_dict(compact=compact),
                 }
+                self._attach_save_slots(res)
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
+            read_card = getattr(self._adapter, "read_card_select", None)
+            cs = read_card() if callable(read_card) else None
+            if cs:
+                annotated_cs = _annotate_card_select(cs)
+                res = {
+                    "ok": True,
+                    "phase": "card_select",
+                    "in_battle": False,
+                    "card_select": annotated_cs,
+                }
+                self._attach_save_slots(res)
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -585,19 +688,52 @@ class BattleSessionService:
                     "battle_info": bi,
                     "party": read_party() if callable(read_party) else None,
                 }
+                self._attach_save_slots(res)
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
-            read_card = getattr(self._adapter, "read_card_select", None)
-            cs = read_card() if callable(read_card) else None
-            if cs:
-                annotated_cs = _annotate_card_select(cs)
+            read_dialog = getattr(self._adapter, "read_dialog_state", None)
+            ds = read_dialog() if callable(read_dialog) else None
+            if isinstance(ds, dict) and (ds.get("awaiting_dialog") or ds.get("active")):
+                norm_ds = dict(ds)
+                norm_ds["awaiting_dialog"] = True
+                norm_ds["active"] = True
                 res = {
                     "ok": True,
-                    "phase": "card_select",
+                    "phase": "dialog_choice",
                     "in_battle": False,
-                    "card_select": annotated_cs,
+                    "dialog": norm_ds,
                 }
+                self._attach_save_slots(res)
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
+            read_cp = getattr(self._adapter, "read_cp_state", None)
+            cp = read_cp() if callable(read_cp) else None
+            if isinstance(cp, dict) and (cp.get("awaiting_cp") or cp.get("active")):
+                res = {
+                    "ok": True,
+                    "phase": "cp_select",
+                    "in_battle": False,
+                    "cp_state": self._normalize_cp_state(cp),
+                }
+                self._attach_save_slots(res)
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
+            read_title = getattr(self._adapter, "read_title_state", None)
+            ts = read_title() if callable(read_title) else None
+            if isinstance(ts, dict) and (ts.get("awaiting_title") or ts.get("active")):
+                norm_ts = dict(ts)
+                norm_ts["awaiting_title"] = True
+                norm_ts["active"] = True
+                res = {
+                    "ok": True,
+                    "phase": "title",
+                    "in_battle": False,
+                    "title": norm_ts,
+                }
+                self._attach_save_slots(res)
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -613,6 +749,7 @@ class BattleSessionService:
                     "map": ms,
                     "party": read_party() if callable(read_party) else None,
                 }
+                self._attach_save_slots(res)
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -625,6 +762,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "battle_result": br,
                 }
+                self._attach_save_slots(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             if time.monotonic() >= deadline:
@@ -634,6 +772,7 @@ class BattleSessionService:
                     "phase": "animating" if (callable(anim_fn) and anim_fn()) else "idle",
                     "in_battle": False,
                 }
+                self._attach_save_slots(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
             self._sleep_fn(0.2)
 
@@ -652,11 +791,19 @@ class BattleSessionService:
         wait_for_speech: str = "finished",
         speech_timeout: float = 6.0,
         fast_forward_max_tiles: int = 0,
+        title_action: Optional[str] = None,
+        toggle_indices: Optional[List[int]] = None,
+        confirm: bool = True,
+        option_index: int = 0,
+        slot: int = -1,
+        confirmed: bool = False,
+        auto_skip_unread: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Execute a non-battle dungeon/prep action with optional Speak-Then-Act and linear fast-forward.
+        """Execute a non-battle dungeon/prep/campaign action with optional Speak-Then-Act and fast-forward.
 
         Supported actions: `start_battle`, `advance_map`, `pick_card`, `apply_party_ops`,
-        `set_auto_result`, `fast_forward`.
+        `set_auto_result`, `fast_forward`, `title_action`, `cp_select`, `dialog_choice`,
+        `save_game`, `load_game`, `refresh_saves`, `set_auto_skip_unread`.
         """
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
@@ -668,6 +815,22 @@ class BattleSessionService:
                     "Start MCP with `--allow-world-actions` or construct BattleSessionService(allow_world_actions=True)."
                 ),
             }
+
+        # Hard confirmation gate for save/load before any side effect or speech (strict bool/int checks)
+        if action in ("save_game", "load_game"):
+            if confirmed is not True or isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+                return {
+                    "ok": False,
+                    "error": "Save/Load requires explicit player confirmation (confirmed=True) and valid slot.",
+                }
+
+        if action == "title_action":
+            t_act = str(title_action or "").strip()
+            if t_act not in _VALID_TITLE_ACTIONS:
+                return {
+                    "ok": False,
+                    "error": f"Invalid title_action '{t_act}'. Expected one of {sorted(_VALID_TITLE_ACTIONS)}.",
+                }
 
         speech_sync: Optional[Dict[str, Any]] = None
         if say and say.strip():
@@ -699,6 +862,11 @@ class BattleSessionService:
             if callable(skip_fn):
                 skip_fn(bool(auto_skip_summary))
 
+        if auto_skip_unread is not None and action != "set_auto_skip_unread":
+            unread_fn = getattr(self._adapter, "set_auto_skip_unread", None)
+            if callable(unread_fn):
+                unread_fn(bool(auto_skip_unread))
+
         parsed_ops: List[tuple[int, int, str]] = []
         for op in party_ops or []:
             if isinstance(op, (list, tuple)) and len(op) >= 3:
@@ -720,6 +888,31 @@ class BattleSessionService:
         elif action == "pick_card":
             fn = getattr(self._adapter, "execute_card_pick", None)
             ok = bool(fn(seq, pick_index)) if callable(fn) else False
+        elif action == "title_action":
+            fn = getattr(self._adapter, "execute_title_action", None)
+            ok = bool(fn(seq, str(title_action))) if callable(fn) else False
+        elif action == "cp_select":
+            fn = getattr(self._adapter, "execute_cp_ops", None)
+            indices = [int(i) for i in (toggle_indices or [])]
+            ok = bool(fn(seq, indices, confirm=bool(confirm))) if callable(fn) else False
+        elif action == "dialog_choice":
+            fn = getattr(self._adapter, "execute_dialog_choice", None)
+            ok = bool(fn(seq, int(option_index))) if callable(fn) else False
+        elif action == "save_game":
+            fn = getattr(self._adapter, "execute_save_op", None)
+            ok = bool(fn(seq, "save", int(slot), confirmed=True)) if callable(fn) else False
+        elif action == "load_game":
+            fn = getattr(self._adapter, "execute_save_op", None)
+            ok = bool(fn(seq, "load", int(slot), confirmed=True)) if callable(fn) else False
+        elif action == "refresh_saves":
+            fn = getattr(self._adapter, "execute_save_op", None)
+            safe_slot = 0 if (isinstance(slot, bool) or not isinstance(slot, int) or slot < 0) else slot
+            ok = bool(fn(seq, "refresh", safe_slot, confirmed=False)) if callable(fn) else False
+        elif action == "set_auto_skip_unread":
+            if auto_skip_unread is None:
+                return {"ok": False, "error": "set_auto_skip_unread requires boolean `auto_skip_unread`."}
+            fn = getattr(self._adapter, "set_auto_skip_unread", None)
+            ok = bool(fn(bool(auto_skip_unread))) if callable(fn) else False
         elif action == "set_auto_result":
             ok = True
         elif action == "fast_forward":
@@ -732,7 +925,12 @@ class BattleSessionService:
         initial_wait = (
             min(wait_seconds, 1.0) if action == "fast_forward" else (wait_seconds if ok else 0.0)
         )
-        world = self.observe_world(compact=True, wait_seconds=max(0.0, initial_wait))
+        consume_after = action not in ("set_auto_skip_unread", "set_auto_result", "refresh_saves")
+        world = self.observe_world(
+            compact=True,
+            wait_seconds=max(0.0, initial_wait),
+            consume_inbox=consume_after,
+        )
 
         ff_limit = int(fast_forward_max_tiles or 0)
         if action == "fast_forward" and ff_limit <= 0:

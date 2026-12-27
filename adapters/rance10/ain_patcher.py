@@ -179,7 +179,7 @@ def verify_patched_code_whitelist(
 
 
 AIN_REF_STRUCT = 21
-PATCH_MARKER_FUNC = "AutoRPG_OnAdvSkipFrame"
+PATCH_MARKER_FUNC = "AutoRPG_OnSaveFrame"
 LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_DumpState",
     "AutoRPG_DumpCardSelect",
@@ -190,6 +190,7 @@ LEGACY_PATCH_MARKER_FUNCS = (
     "AutoRPG_OnMapFrameV2",
     "AutoRPG_OnBInfoFrame",
     "AutoRPG_OnPopupFrame",
+    "AutoRPG_OnAdvSkipFrame",
 )
 
 
@@ -434,6 +435,35 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     S_BINFO_CMD = s_idx("binfo_command.r10")
     S_BINFO_HDR = s_idx("BINFO_HEADER\t")
     S_BINFO_IDLE = s_idx("BINFO_IDLE\t")
+    # Phase 1 Autonomy bridge strings (save/load, title, CP, dialog, unread skip)
+    S_AUTO_SKIP_UNREAD_FLAG = s_idx("auto_skip_unread.flag")
+    S_SAVE_TMP = s_idx("save_slots.tmp")
+    S_SAVE_FILE = s_idx("save_slots.r10")
+    S_SAVE_CMD = s_idx("save_cmd.r10")
+    S_SAVE_HDR = s_idx("SAVE_HEADER\t")
+    S_PIPE_SEP = s_idx(" | ")
+    S_TITLE_TMP = s_idx("title_state.tmp")
+    S_TITLE_FILE = s_idx("title_state.r10")
+    S_TITLE_CMD = s_idx("title_cmd.r10")
+    S_TITLE_HDR = s_idx("TITLE_HEADER\t")
+    S_TITLE_IDLE = s_idx("TITLE_IDLE\t")
+    S_CP_TMP = s_idx("cp_state.tmp")
+    S_CP_FILE = s_idx("cp_state.r10")
+    S_CP_CMD = s_idx("cp_cmd.r10")
+    S_CP_HDR = s_idx("CP_HEADER\t")
+    S_CP_OPT = s_idx("CP_OPT\t")
+    S_CP_IDLE = s_idx("CP_IDLE\t")
+    S_DLG_TMP = s_idx("dialog_state.tmp")
+    S_DLG_FILE = s_idx("dialog_state.r10")
+    S_DLG_CMD = s_idx("dialog_cmd.r10")
+    S_DLG_HDR = s_idx("DIALOG_HEADER\t")
+    S_DLG_OPT = s_idx("OPT\t")
+    S_DLG_IDLE = s_idx("DIALOG_IDLE\t")
+    S_DLG_KIND_ADV = s_idx("adv_selection")
+    S_DLG_KIND_QADV = s_idx("quest_adv_selection")
+    S_DLG_KIND_YESNO = s_idx("yes_no")
+    S_YES_LABEL = s_idx("是")
+    S_NO_LABEL = s_idx("否")
 
     # ---- Global table additions (group_index = -1 -> excluded from save data!) ----
     orig_glob_count = len(ain.globals)
@@ -467,7 +497,31 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_ADV = orig_glob_count + 27
     G_ADV_TICK = orig_glob_count + 28
     G_ADV_AUTOSKIP = orig_glob_count + 29
-    NUM_ADDED_GLOBALS = 30
+    # Phase 1 Autonomy globals (all group_index = -1)
+    G_SAVE_SEQ = orig_glob_count + 30
+    G_SAVE_TICK = orig_glob_count + 31
+    G_SAVE_LAST_CMD = orig_glob_count + 32
+    G_SAVE_BOOT = orig_glob_count + 33
+    G_TITLE = orig_glob_count + 34
+    G_TITLE_WAIT = orig_glob_count + 35
+    G_TITLE_SEQ = orig_glob_count + 36
+    G_TITLE_TICK = orig_glob_count + 37
+    G_CP = orig_glob_count + 38
+    G_CP_WAIT = orig_glob_count + 39
+    G_CP_SEQ = orig_glob_count + 40
+    G_CP_TICK = orig_glob_count + 41
+    G_ADV_QSEL = orig_glob_count + 42
+    G_YESNO = orig_glob_count + 43
+    G_YESNO_CAPTION = orig_glob_count + 44
+    G_DLG_KIND = orig_glob_count + 45
+    G_DLG_SEQ = orig_glob_count + 46
+    G_DLG_TICK = orig_glob_count + 47
+    G_DLG_LAST_CMD = orig_glob_count + 48
+    G_ADV_UNREAD_SKIP = orig_glob_count + 49
+    G_SAVE_LAST_OP_SEQ = orig_glob_count + 50
+    G_SAVE_LAST_OP_OK = orig_glob_count + 51
+    G_SAVE_LAST_MAP_SEQ = orig_glob_count + 52
+    NUM_ADDED_GLOBALS = 53
 
     ST_SCENE_BATTLE = sym.st("SceneBattle")
     ST_SCENE_BINFO = sym.st("SceneBattleInformation")
@@ -478,6 +532,12 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     ST_SCENE_MAPCARD = sym.st("SceneQuestMapGetCardDialog")
     ST_SCENE_SUMMARY = sym.st("SceneSummary")
     ST_SCENE_ADV = sym.st("SceneAdv")
+    ST_SCENE_TITLE = sym.st("SceneTitle")
+    ST_SCENE_CP = sym.st("SceneClearPoint")
+    ST_CP_BTN = sym.st("ClearPointBonusButton")
+    ST_SCENE_ADV_QSEL = sym.st("SceneAdvQuestSelection")
+    ST_SCENE_YESNO = sym.st("SceneYesNoDialog")
+    ST_SAVE_OBJ_INFO = sym.st("SaveObjectInfo")
     ST_QUEST = sym.st("Quest")
     ST_QM_OBJECT = sym.st("QuestMapObject")
     ST_QM_PARAM = sym.st("QuestMapParamAccessor")
@@ -542,6 +602,29 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             _pack_global_var("g_autorpg_adv", AinType(AIN_REF_STRUCT, ST_SCENE_ADV, 0), -1, enc),
             _pack_global_var("g_autorpg_adv_tick", AinType(AIN_INT, -1, 0), -1, enc),
             _pack_global_var("g_autorpg_adv_autoskip", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_last_cmd", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_boot", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_title", AinType(AIN_REF_STRUCT, ST_SCENE_TITLE, 0), -1, enc),
+            _pack_global_var("g_autorpg_title_waiting", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_title_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_title_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_cp", AinType(AIN_REF_STRUCT, ST_SCENE_CP, 0), -1, enc),
+            _pack_global_var("g_autorpg_cp_waiting", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_cp_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_cp_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_adv_qsel", AinType(AIN_REF_STRUCT, ST_SCENE_ADV_QSEL, 0), -1, enc),
+            _pack_global_var("g_autorpg_yesno", AinType(AIN_REF_STRUCT, ST_SCENE_YESNO, 0), -1, enc),
+            _pack_global_var("g_autorpg_yesno_caption", AinType(AIN_STRING, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_dlg_kind", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_dlg_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_dlg_tick", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_dlg_last_cmd", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_adv_unread_skip", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_last_op_seq", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_last_op_ok", AinType(AIN_INT, -1, 0), -1, enc),
+            _pack_global_var("g_autorpg_save_last_map_seq", AinType(AIN_INT, -1, 0), -1, enc),
         ]
     )
 
@@ -559,6 +642,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     G_REPLAY_FLAG = sym.glob("g_replayFlag")
     G_MSG_IS_READ = sym.glob("message::detail::g_已读消息")
     G_MSG_WAIT_KEY = sym.glob("message::detail::g_bMessageWaitKey")
+    G_GAME_CTX = sym.glob("g_gameContext")
+    G_ADV_SEL = sym.glob("g_advSelection")
 
     HLL_SYS_GAMEFOLDER = sym.hll("SystemService", "GetGameFolderPath", 0)
     HLL_FO_EXIST = sym.hll("FileOperation", "ExistFile", 1)
@@ -683,8 +768,60 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_MSG_SKIP_GET = sym.fn("message::detail::快进模式确认", nr_args=0)
     FN_MSG_SKIP_SET = sym.fn("message::detail::快进模式设定", nr_args=1)
     FN_MSG_SKIP_UPD = sym.fn("message::detail::快进中フラグ更新", nr_args=0)
+    FN_MSG_FULLSKIP_SET = sym.fn("message::detail::全文快进设定", nr_args=1)
+    FN_MSG_FULLSKIP_GET = sym.fn("message::detail::全文快进设定取得", nr_args=0)
     FN_CFG_SKIP_ALL = sym.fn("AFL_Config_GetSkipAllMessage", nr_args=0)
     FN_END_WAIT_CLICK = sym.fn("AFL_Parts_EndWaitForClick", nr_args=1)
+
+    # Phase 1 Autonomy native engine symbols (all verified against Rance10.ain)
+    FN_GC_CHAPTER = sym.fn("GameContext@Chapter::get", nr_args=0)
+    FN_GC_TURN = sym.fn("GameContext@Turn::get", nr_args=0)
+    FN_GC_PHASE = sym.fn("GameContext@Phase::get", nr_args=0)
+    FN_GC_CP_CH1 = sym.fn("GameContext@IsUsableClearPointChapter1::get", nr_args=0)
+    FN_GAME_CHAPTER_STR = sym.fn("GameChapter@String", nr_args=1)
+    FN_GAME_PHASE_STR = sym.fn("GamePhase@String", nr_args=1)
+
+    FN_LS_IS_EXIST = sym.fn("LocalSave::IsExist", nr_args=1)
+    FN_LS_EMPTY_IDX = sym.fn("LocalSave::GetEmptyIndex", nr_args=0)
+    FN_LS_CREATE_INFO = sym.fn("LocalSave::CreateSaveInfo", nr_args=1)
+    FN_LS_SAVE = sym.fn("LocalSave::Save", nr_args=1)
+    FN_LS_GET_INFO = sym.fn("LocalSave::GetSaveObjectInfo", nr_args=2)
+    FN_SOI_CHAPTER = sym.fn("SaveObjectInfo@GetChapter", nr_args=0)
+    FN_SOI_PHASE = sym.fn("SaveObjectInfo@GetPhase", nr_args=0)
+    FN_SOI_DATETIME = sym.fn("SaveObjectInfo@GetDateTime", nr_args=0)
+    FN_SOI_TURN = sym.fn("SaveObjectInfo@GetTurn", nr_args=0)
+    FN_SOI_COMMENT = sym.fn("SaveObjectInfo@GetComment", nr_args=0)
+    FN_RESET_LOAD_RUN = sym.fn("ResetLoadManager::Run", nr_args=1)
+
+    FN_STITLE_CTOR = sym.fn("SceneTitle@0", nr_args=1)
+    FN_STITLE_INIT2 = sym.fn("SceneTitle@2", nr_args=0)
+    FN_STITLE_ONCLICK = sym.fn("SceneTitle@OnClickMenu", nr_args=1)
+
+    FN_SCP_CTOR = sym.fn("SceneClearPoint@0", nr_args=2)
+    FN_SCP_INIT2 = sym.fn("SceneClearPoint@2", nr_args=0)
+    FN_SCP_CLOSE = sym.fn("SceneClearPoint@Close", nr_args=1)
+    FN_SCP_PT_UNUSED = sym.fn("SceneClearPoint@PointUnused::get", nr_args=0)
+    FN_SCP_START_TYPE = sym.fn("SceneClearPoint@StartType::get", nr_args=0)
+    FN_CPB_IS_USE_SET = sym.fn("ClearPointBonus@IsUse::set", nr_args=1)
+    # Locate ClearPointBonusButton toggle lambda dynamically (verifies IsUse::set inside)
+    FN_CP_BTN_TOGGLE = -1
+    _push_cp_set = struct.pack("<Hi", OP_PUSH, FN_CPB_IS_USE_SET)
+    for _fn in ain.functions:
+        if _fn.name.startswith("ClearPointBonusButton@<lambda : ClearPointBonusButton@Init"):
+            _chunk = bytes(orig_code[_fn.address : min(_fn.address + 256, orig_code_len)])
+            if _push_cp_set in _chunk:
+                FN_CP_BTN_TOGGLE = _fn.index
+                break
+    if FN_CP_BTN_TOGGLE == -1:
+        raise ValueError("Could not locate ClearPointBonusButton toggle lambda in AIN")
+
+    FN_ADVSEL_ONCLICK = sym.fn("AdvSelection@OnClick", nr_args=1)
+    FN_ADV_QSEL_CTOR = sym.fn("SceneAdvQuestSelection@0", nr_args=2)
+    FN_ADV_QSEL_INIT2 = sym.fn("SceneAdvQuestSelection@2", nr_args=0)
+    FN_ADV_QSEL_ONCLICK = sym.fn("SceneAdvQuestSelection@OnClick", nr_args=1)
+    FN_YESNO_CTOR = sym.fn("SceneYesNoDialog@0", nr_args=2)
+    FN_YESNO_INIT2 = sym.fn("SceneYesNoDialog@2", nr_args=0)
+    FN_YESNO_ONCLICK = sym.fn("SceneYesNoDialog@OnClick", nr_args=1)
     FN_BR_TREASURE = sym.fn("BattleResult@GetTotalPerTreasure", nr_args=0)
     FN_BR_EXP = sym.fn("BattleResult@GetTotalExp", nr_args=0)
     FN_PCP_TREASURE_MISS = sym.fn("PlayerCommonParam@TreasureNotGetCount::get", nr_args=0)
@@ -817,6 +954,17 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     M_GCV_CARD = sym.member("GetCardView", "m_card")
     M_GCV_RARE = sym.member("GetCardView", "m_rareType")
     M_GCV_TYPE = sym.member("GetCardView", "m_type")
+    M_STITLE_STACK = sym.member("SceneTitle", "m_sceneStack")
+    M_SCP_STACK = sym.member("SceneClearPoint", "m_sceneStack")
+    M_SCP_BUTTONS = sym.member("SceneClearPoint", "m_buttons")
+    M_CPBTN_BONUS = sym.member("ClearPointBonusButton", "m_bonus")
+    M_ADVSEL_SELECTION = sym.member("AdvSelection", "m_selection")
+    M_ADVSEL_SELECTED = sym.member("AdvSelection", "m_selected")
+    M_ADVSEL_BUTTON = sym.member("AdvSelection", "m_button")
+    M_ADVQSEL_STACK = sym.member("SceneAdvQuestSelection", "m_sceneStack")
+    M_ADVQSEL_VIEW = sym.member("SceneAdvQuestSelection", "m_view")
+    M_QMSV_SELS = sym.member("QuestMapSelectionView", "m_selections")
+    M_YESNO_STACK = sym.member("SceneYesNoDialog", "m_sceneStack")
 
     # ---- New function indices ----
     orig_fn_count = len(ain.functions)
@@ -849,6 +997,19 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     FN_ON_BINFO_FRAME = orig_fn_count + 26
     FN_ON_POPUP_FRAME = orig_fn_count + 27
     FN_ON_ADV_SKIP_FRAME = orig_fn_count + 28
+    # Phase 1 Autonomy functions (29..40)
+    FN_CAN_SAVE_NOW = orig_fn_count + 29
+    FN_DUMP_SAVE_SLOTS = orig_fn_count + 30
+    FN_WRITE_TITLE_IDLE = orig_fn_count + 31
+    FN_DUMP_TITLE = orig_fn_count + 32
+    FN_ON_TITLE_FRAME = orig_fn_count + 33
+    FN_WRITE_CP_IDLE = orig_fn_count + 34
+    FN_DUMP_CP = orig_fn_count + 35
+    FN_ON_CP_FRAME = orig_fn_count + 36
+    FN_WRITE_DLG_IDLE = orig_fn_count + 37
+    FN_DUMP_DLG = orig_fn_count + 38
+    FN_ON_DLG_FRAME = orig_fn_count + 39
+    FN_ON_SAVE_FRAME = orig_fn_count + 40
 
     cb = _CodeBuilder(base_addr=orig_code_len)
 
@@ -2198,6 +2359,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ON_BINFO_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_POPUP_FRAME)
     cb.emit(OP_CALLFUNC, FN_ON_ADV_SKIP_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_TITLE_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_CP_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_DLG_FRAME)
+    cb.emit(OP_CALLFUNC, FN_ON_SAVE_FRAME)
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_FRAME)
     func_entries.append(
@@ -3419,6 +3584,8 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_DUMP_PARTY)
     set_g_int(G_MAP_WAIT, lambda: cb.emit(OP_PUSH, 1))
     set_g_int(G_MAP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_SAVE_LAST_MAP_SEQ, lambda: load_g(G_MAP_SEQ))
+    cb.emit(OP_CALLFUNC, FN_DUMP_SAVE_SLOTS)
     cb.label("mready_done")
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_MAP_READY)
@@ -3486,6 +3653,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFZ, "mfr_ret")
+
+    # Auto-refresh save_slots.r10 once whenever SceneQuestMap reaches a new map_seq (throttled; never per-frame)
+    load_g(G_MAP_SEQ)
+    load_g(G_SAVE_LAST_MAP_SEQ)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "mfr_after_save_sync")
+    set_g_int(G_SAVE_LAST_MAP_SEQ, lambda: load_g(G_MAP_SEQ))
+    cb.emit(OP_CALLFUNC, FN_DUMP_SAVE_SLOTS)
+    cb.label("mfr_after_save_sync")
 
     # Poll every 8 frames (~7.5 Hz)
     set_g_int(G_MAP_TICK, lambda: (load_g(G_MAP_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
@@ -4250,22 +4426,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     # =========================================================================
     # FN 28: AutoRPG_OnAdvSkipFrame() -> void
-    #   Safely drives native read-only skip inside `SceneAdv@RunAdv` for seen
-    #   story cutscenes that bypassed `SceneSummary` (either lacking SummaryData
-    #   or with SummaryMode disabled in game config).
-    #
-    #   7-layer safety invariants:
-    #     1. Strictly gated on `auto_skip_summary.flag` (opt-in + F8 pause safe).
-    #     2. Only active while `g_advMessageWindow != -1` and `SceneAdv` is the
-    #        topmost active scene (`m_sceneStack != -1 && !IsFinish && IsActive`).
-    #     3. Never triggers in Replay mode (`!g_replayFlag.IsActive()`).
-    #     4. Never triggers during in-ADV choices (`AdvSelection` has wait_key=0).
-    #     5. Respects engine `IsMessageSkipPermission()`.
-    #     6. Hard per-line read-only lock (`message::detail::g_已读消息 != 0`);
-    #        immediately halts on the very first unread line (0-frame latency).
-    #     7. If player enabled `AFL_Config_GetSkipAllMessage()`, never enables
-    #        global skip mode — instead advances only the verified-read line via
-    #        `AFL_Parts_EndWaitForClick(0)`; cleans `g_advMode.IsSkipMode` on exit.
+    #   Safely drives native skip inside `SceneAdv@RunAdv`:
+    #     - Optional unread skip (`auto_skip_unread.flag`): enables native
+    #       `message::detail::全文快进设定(true)` ONLY while in active SceneAdv,
+    #       not in Replay mode, not in menus/dialogs, and with NO active choice
+    #       (`g_advSelection` empty/hidden); immediately resets `全文快进设定(false)`
+    #       upon encountering choices, dialogs, menus, leaving SceneAdv, or flag removal.
+    #     - Default seen-only skip (`auto_skip_summary.flag`): strict per-line
+    #       read-only lock (`message::detail::g_已读消息 != 0`), completely unaffected
+    #       when `auto_skip_unread.flag` is absent.
     # =========================================================================
     cb.emit(OP_FUNC, FN_ON_ADV_SKIP_FRAME)
     addr_adv_skip = cb.pc
@@ -4276,7 +4445,15 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_EQUALE)
     cb.emit_jump(OP_IFZ, "adv_in_run")
 
-    # Clean up any skip mode we activated and avoid polluting g_advMode.IsSkipMode
+    # Reset unread full-skip immediately upon leaving SceneAdv
+    load_g(G_ADV_UNREAD_SKIP)
+    cb.emit_jump(OP_IFZ, "adv_out_chk_seen")
+    set_g_int(G_ADV_UNREAD_SKIP, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_SET)
+
+    # Clean up any seen-only skip mode we activated and avoid polluting g_advMode.IsSkipMode
+    cb.label("adv_out_chk_seen")
     load_g(G_ADV_AUTOSKIP)
     cb.emit_jump(OP_IFZ, "adv_out_chk_ref")
     set_g_int(G_ADV_AUTOSKIP, lambda: cb.emit(OP_PUSH, 0))
@@ -4286,6 +4463,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_MSG_SKIP_SET)
     cb.emit(OP_CALLFUNC, FN_MSG_SKIP_UPD)
     cb.label("adv_out_clr_mode")
+    load_g(G_ADV_MODE)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_out_chk_ref")
     load_g(G_ADV_MODE)
     cb.emit(OP_PUSH, M_AM_IS_SKIP)
     cb.emit(OP_PUSH, 0)
@@ -4315,13 +4496,18 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
 
     # --- B. Inside SceneAdv@RunAdv (`g_advMessageWindow != -1`) ---
     cb.label("adv_in_run")
-    # 1) Never auto-skip during Replay mode
+    # 1) Never auto-skip during Replay mode (NULL-guarded)
+    load_g(G_REPLAY_FLAG)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_after_replay")
     load_g(G_REPLAY_FLAG)
     cb.emit(OP_PUSH, FN_REPLAY_IS_ACTIVE)
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    cb.label("adv_after_replay")
 
-    # 2) Verify captured SceneAdv & active top SceneStack (yield on menus/save/load/config)
+    # 2) Verify captured SceneAdv & active top SceneStack (yield on menus/save/load/config/dialogs)
     load_g(G_ADV)
     cb.emit(OP_PUSH, -1)
     cb.emit(OP_EQUALE)
@@ -4349,33 +4535,95 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLMETHOD, 0)
     cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
 
-    # 3) Respect engine skip permission & strict per-line read flag
+    # 2b) 0-frame halt on any active choice or confirmation dialog
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "adv_chk_perm")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_BUTTON)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_SELECTION)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFNZ, "adv_stop_if_auto")
+
+    # 3) Respect engine skip permission
+    cb.label("adv_chk_perm")
     cb.emit(OP_CALLFUNC, FN_MSG_SKIP_PERM)
     cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
-    load_g(G_MSG_IS_READ)
-    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
 
-    # 4) Only engage during message click-wait (`g_bMessageWaitKey != 0`);
-    #    in-ADV choices (`AdvSelection@Show`) run with `g_bMessageWaitKey == 0`.
-    load_g(G_MSG_WAIT_KEY)
-    cb.emit_jump(OP_IFZ, "adv_ret")
-
-    # 5) Throttle disk flag probe (every 6 frames when idle, every 12 frames while auto-skipping)
+    # 3b) Opt-in unread skip (`auto_skip_unread.flag`) — throttled probe every 6 frames
     set_g_int(G_ADV_TICK, lambda: (load_g(G_ADV_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
-    load_g(G_ADV_AUTOSKIP)
-    cb.emit_jump(OP_IFZ, "adv_wait_idle_tick")
-    load_g(G_ADV_TICK)
-    cb.emit(OP_PUSH, 12)
-    cb.emit(OP_LT)
-    cb.emit_jump(OP_IFZ, "adv_reset_tick")
-    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
-    cb.emit_jump(OP_IFNZ, "adv_ret")
-    cb.emit_jump(OP_JUMP, "adv_reset_tick")
-
-    cb.label("adv_wait_idle_tick")
+    load_g(G_ADV_UNREAD_SKIP)
+    cb.emit_jump(OP_IFZ, "adv_unread_probe_idle")
     load_g(G_ADV_TICK)
     cb.emit(OP_PUSH, 6)
     cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "adv_unread_check_disk")
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_GET)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_SET)
+    cb.emit_jump(OP_JUMP, "adv_ret")
+
+    cb.label("adv_unread_probe_idle")
+    load_g(G_ADV_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "adv_seen_gate")
+
+    cb.label("adv_unread_check_disk")
+    set_g_int(G_ADV_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_AUTO_SKIP_UNREAD_FLAG)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "adv_unread_off")
+    set_g_int(G_ADV_UNREAD_SKIP, lambda: cb.emit(OP_PUSH, 1))
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_GET)
+    cb.emit_jump(OP_IFNZ, "adv_ret")
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_SET)
+    cb.emit_jump(OP_JUMP, "adv_ret")
+
+    cb.label("adv_unread_off")
+    load_g(G_ADV_UNREAD_SKIP)
+    cb.emit_jump(OP_IFZ, "adv_seen_gate_disk")
+    set_g_int(G_ADV_UNREAD_SKIP, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_SET)
+
+    # 4) Default seen-only skip path (strict per-line read flag + click-wait)
+    cb.label("adv_seen_gate_disk")
+    load_g(G_MSG_IS_READ)
+    cb.emit_jump(OP_IFZ, "adv_stop_seen_only")
+    load_g(G_MSG_WAIT_KEY)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    cb.emit_jump(OP_JUMP, "adv_reset_tick")
+
+    cb.label("adv_seen_gate")
+    load_g(G_MSG_IS_READ)
+    cb.emit_jump(OP_IFZ, "adv_stop_seen_only")
+    load_g(G_MSG_WAIT_KEY)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    load_g(G_ADV_AUTOSKIP)
+    cb.emit_jump(OP_IFZ, "adv_ret")
+    cb.emit(OP_CALLFUNC, FN_MSG_SKIP_GET)
     cb.emit_jump(OP_IFNZ, "adv_ret")
 
     cb.label("adv_reset_tick")
@@ -4383,7 +4631,7 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
     push_dir_plus(S_AUTO_SKIP_FLAG)
     cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
-    cb.emit_jump(OP_IFZ, "adv_stop_if_auto")
+    cb.emit_jump(OP_IFZ, "adv_stop_seen_only")
 
     # 6) Safe read-only skip dispatch
     cb.emit(OP_CALLFUNC, FN_CFG_SKIP_ALL)
@@ -4403,6 +4651,13 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit_jump(OP_JUMP, "adv_ret")
 
     cb.label("adv_stop_if_auto")
+    load_g(G_ADV_UNREAD_SKIP)
+    cb.emit_jump(OP_IFZ, "adv_stop_seen_only")
+    set_g_int(G_ADV_UNREAD_SKIP, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_MSG_FULLSKIP_SET)
+
+    cb.label("adv_stop_seen_only")
     load_g(G_ADV_AUTOSKIP)
     cb.emit_jump(OP_IFZ, "adv_ret")
     set_g_int(G_ADV_AUTOSKIP, lambda: cb.emit(OP_PUSH, 0))
@@ -4416,7 +4671,1608 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     cb.emit(OP_RETURN)
     cb.emit(OP_ENDFUNC, FN_ON_ADV_SKIP_FRAME)
     func_entries.append(
-        _pack_func_entry(addr_adv_skip, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, [], enc)
+        _pack_func_entry(addr_adv_skip, "AutoRPG_OnAdvSkipFrame", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 29: AutoRPG_CanSaveNow() -> int (1 if safe to call LocalSave::Save, else 0)
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_CAN_SAVE_NOW)
+    addr_can_save = cb.pc
+    for g_block in (
+        G_TITLE,
+        G_CP,
+        G_BATTLE,
+        G_RESULT,
+        G_GETCARD,
+        G_YESNO,
+        G_ADV_QSEL,
+        G_NEWCARD,
+        G_MAPCARD,
+        G_SUMMARY,
+    ):
+        load_g(g_block)
+        cb.emit(OP_PUSH, -1)
+        cb.emit(OP_NOTE)
+        cb.emit_jump(OP_IFNZ, "csave_no")
+
+    # Require active in-game phase (GamePhase::None == 0 -> not in playable campaign)
+    emit_method0_on_g(G_GAME_CTX, FN_GC_PHASE)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csave_no")
+
+    # Block during in-ADV selection buttons
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csave_chk_map")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_BUTTON)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFNZ, "csave_no")
+
+    # If inside SceneQuestMap, require route waiting (not moving/animating between nodes)
+    cb.label("csave_chk_map")
+    load_g(G_QUESTMAP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csave_chk_adv")
+    load_g(G_MAP_WAIT)
+    cb.emit_jump(OP_IFZ, "csave_no")
+
+    # If inside active ADV message run, require stable click-wait (not mid-animation)
+    cb.label("csave_chk_adv")
+    load_g(G_ADV)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csave_yes")
+    load_g(G_ADV_MSG_WIN)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "csave_yes")
+    load_g(G_MSG_WAIT_KEY)
+    cb.emit_jump(OP_IFZ, "csave_no")
+
+    cb.label("csave_yes")
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_RETURN)
+    cb.label("csave_no")
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_CAN_SAVE_NOW)
+    func_entries.append(
+        _pack_func_entry(addr_can_save, "AutoRPG_CanSaveNow", AinType(AIN_INT, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 30: AutoRPG_DumpSaveSlots() -> void
+    #   Atomically exports `.autorpg_bridge/save_slots.r10`:
+    #     SAVE_HEADER\t<seq>\t<can_save>\t<can_load>\t<first_empty_slot>\t<current_turn>\t<current_phase>
+    #     SLOT\t<slot_index>\t<exists>\t<title_or_comment>\t<turn>\t<info>
+    #     END
+    # =========================================================================
+    save_dump_locals = [
+        _VarSpec("slot", AinType(AIN_INT, -1, 0)),                                # 0
+        _VarSpec("empty_cnt", AinType(AIN_INT, -1, 0)),                           # 1
+        _VarSpec("can_save", AinType(AIN_INT, -1, 0)),                            # 2
+        _VarSpec("can_load", AinType(AIN_INT, -1, 0)),                            # 3
+        _VarSpec("r_info", AinType(AIN_REF_STRUCT, ST_SAVE_OBJ_INFO, 0)),         # 4
+    ]
+    SD_SLOT, SD_EMPTY, SD_CANSAVE, SD_CANLOAD, SD_INFO = 0, 1, 2, 3, 4
+
+    cb.emit(OP_FUNC, FN_DUMP_SAVE_SLOTS)
+    addr_dump_save = cb.pc
+    # Ensure sentinels are initialized even if first dump happens before AutoRPG_OnSaveFrame
+    load_g(G_SAVE_BOOT)
+    cb.emit_jump(OP_IFNZ, "sd_boot_ok")
+    set_g_int(G_SAVE_BOOT, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_SAVE_LAST_CMD, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_DLG_LAST_CMD, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_OP_SEQ, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_OP_OK, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_MAP_SEQ, lambda: cb.emit(OP_PUSH, -1))
+    cb.label("sd_boot_ok")
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    set_l_int(SD_CANSAVE, lambda: cb.emit(OP_CALLFUNC, FN_CAN_SAVE_NOW))
+    set_l_int(SD_CANLOAD, lambda: cb.emit(OP_PUSH, 0))
+    load_l(SD_CANSAVE)
+    cb.emit_jump(OP_IFNZ, "sd_set_canload")
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "sd_set_canload")
+    for g_ready in (G_WAITING, G_MAP_WAIT, G_BINFO_WAIT, G_CARD_WAIT):
+        load_g(g_ready)
+        cb.emit_jump(OP_IFNZ, "sd_set_canload")
+    cb.emit_jump(OP_JUMP, "sd_open")
+    cb.label("sd_set_canload")
+    set_l_int(SD_CANLOAD, lambda: cb.emit(OP_PUSH, 1))
+
+    cb.label("sd_open")
+    set_g_int(G_SAVE_SEQ, lambda: (load_g(G_SAVE_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    push_dir_plus(S_SAVE_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "sd_exit")
+
+    # SAVE_HEADER\t<seq>\t<can_save>\t<can_load>\t<first_empty_slot>\t<current_turn>\t<current_phase>\t<last_op_seq>\t<last_op_ok>\n
+    tf_write_s(S_SAVE_HDR)
+    tf_write_int(lambda: load_g(G_SAVE_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_l(SD_CANSAVE))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_l(SD_CANLOAD))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_CALLFUNC, FN_LS_EMPTY_IDX))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_GAME_CTX, FN_GC_TURN))
+    tf_write_s(S_TAB)
+    tf_write_clean(
+        lambda: (
+            emit_method0_on_g(G_GAME_CTX, FN_GC_PHASE),
+            cb.emit(OP_CALLFUNC, FN_GAME_PHASE_STR),
+        )
+    )
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_g(G_SAVE_LAST_OP_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_g(G_SAVE_LAST_OP_OK))
+    tf_write_s(S_NL)
+
+    # Allocate a reusable SaveObjectInfo via native LocalSave::CreateSaveInfo(0) (zero OP_NEW needed!)
+    store_owned_ref_l(
+        SD_INFO,
+        lambda: (cb.emit(OP_PUSH, 0), cb.emit(OP_CALLFUNC, FN_LS_CREATE_INFO)),
+    )
+
+    def _emit_write_occupied_slot(lbl_prefix: str) -> None:
+        tf_write_s(S_SLOT)
+        tf_write_int(lambda: load_l(SD_SLOT))
+        tf_write_s(S_TAB)
+        tf_write_int(lambda: cb.emit(OP_PUSH, 1))
+        tf_write_s(S_TAB)
+        load_l(SD_INFO)
+        cb.emit(OP_PUSH, -1)
+        cb.emit(OP_EQUALE)
+        cb.emit_jump(OP_IFNZ, f"{lbl_prefix}_noinfo")
+        load_l(SD_INFO)
+        load_l(SD_SLOT)
+        cb.emit(OP_CALLFUNC, FN_LS_GET_INFO)
+        cb.emit_jump(OP_IFZ, f"{lbl_prefix}_noinfo")
+        tf_write_clean(lambda: emit_method0_on_l(SD_INFO, FN_SOI_COMMENT))
+        tf_write_s(S_TAB)
+        tf_write_int(lambda: emit_method0_on_l(SD_INFO, FN_SOI_TURN))
+        tf_write_s(S_TAB)
+        tf_write_clean(
+            lambda: (
+                emit_method0_on_l(SD_INFO, FN_SOI_CHAPTER),
+                cb.emit(OP_CALLFUNC, FN_GAME_CHAPTER_STR),
+                cb.emit(OP_S_PUSH, S_PIPE_SEP),
+                cb.emit(OP_S_ADD),
+                emit_method0_on_l(SD_INFO, FN_SOI_PHASE),
+                cb.emit(OP_CALLFUNC, FN_GAME_PHASE_STR),
+                cb.emit(OP_S_ADD),
+                cb.emit(OP_S_PUSH, S_PIPE_SEP),
+                cb.emit(OP_S_ADD),
+                emit_method0_on_l(SD_INFO, FN_SOI_DATETIME),
+                cb.emit(OP_S_ADD),
+            )
+        )
+        tf_write_s(S_NL)
+        cb.emit_jump(OP_JUMP, f"{lbl_prefix}_done")
+        cb.label(f"{lbl_prefix}_noinfo")
+        tf_write_s(S_EMPTY)
+        tf_write_s(S_TAB)
+        tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+        tf_write_s(S_TAB)
+        tf_write_s(S_EMPTY)
+        tf_write_s(S_NL)
+        cb.label(f"{lbl_prefix}_done")
+
+    # Scan manual save slots 0..998 (all occupied + first 5 empty)
+    set_l_int(SD_EMPTY, lambda: cb.emit(OP_PUSH, 0))
+    set_l_int(SD_SLOT, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("sd_loop")
+    load_l(SD_SLOT)
+    cb.emit(OP_PUSH, 999)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "sd_auto_start")
+    load_l(SD_SLOT)
+    cb.emit(OP_CALLFUNC, FN_LS_IS_EXIST)
+    cb.emit_jump(OP_IFZ, "sd_chk_empty")
+    _emit_write_occupied_slot("sd_occ")
+    cb.emit_jump(OP_JUMP, "sd_next")
+
+    cb.label("sd_chk_empty")
+    load_l(SD_EMPTY)
+    cb.emit(OP_PUSH, 5)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "sd_next")
+    set_l_int(SD_EMPTY, lambda: (load_l(SD_EMPTY), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    tf_write_s(S_SLOT)
+    tf_write_int(lambda: load_l(SD_SLOT))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_s(S_EMPTY)
+    tf_write_s(S_NL)
+
+    cb.label("sd_next")
+    set_l_int(SD_SLOT, lambda: (load_l(SD_SLOT), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "sd_loop")
+
+    # Also include any occupied Chapter 1 auto-save slots (5000..5009)
+    cb.label("sd_auto_start")
+    set_l_int(SD_SLOT, lambda: cb.emit(OP_PUSH, 5000))
+    cb.label("sd_auto_loop")
+    load_l(SD_SLOT)
+    cb.emit(OP_PUSH, 5010)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "sd_finish")
+    load_l(SD_SLOT)
+    cb.emit(OP_CALLFUNC, FN_LS_IS_EXIST)
+    cb.emit_jump(OP_IFZ, "sd_auto_next")
+    _emit_write_occupied_slot("sd_auto_occ")
+    cb.label("sd_auto_next")
+    set_l_int(SD_SLOT, lambda: (load_l(SD_SLOT), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "sd_auto_loop")
+
+    cb.label("sd_finish")
+    clear_ref_l(SD_INFO)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_SAVE_FILE)
+    push_dir_plus(S_SAVE_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+
+    cb.label("sd_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_SAVE_SLOTS)
+    func_entries.append(
+        _pack_func_entry(addr_dump_save, "AutoRPG_DumpSaveSlots", AinType(AIN_VOID, -1, 0), 0, save_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 31: AutoRPG_WriteTitleIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_TITLE_IDLE)
+    addr_title_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_TITLE_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "tidle_done")
+    tf_write_s(S_TITLE_IDLE)
+    tf_write_int(lambda: load_g(G_TITLE_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_TITLE_FILE)
+    push_dir_plus(S_TITLE_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("tidle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_TITLE_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_title_idle, "AutoRPG_WriteTitleIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 32: AutoRPG_DumpTitleState() -> void
+    #   TITLE_HEADER\t<seq>\t<has_cp_bonus>\nEND\n
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_DUMP_TITLE)
+    addr_dump_title = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_TITLE_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "tdump_done")
+    tf_write_s(S_TITLE_HDR)
+    tf_write_int(lambda: load_g(G_TITLE_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_GAME_CTX, FN_GC_CP_CH1))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_TITLE_FILE)
+    push_dir_plus(S_TITLE_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("tdump_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_TITLE)
+    func_entries.append(
+        _pack_func_entry(addr_dump_title, "AutoRPG_DumpTitleState", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 33: AutoRPG_OnTitleFrame() -> void
+    #   Handles SceneTitle activation/export + safe OnClickMenu dispatch.
+    #   Action codes in title_cmd.r10:
+    #     1 -> TitleMenu::Chapter1 (0)
+    #     2 -> TitleMenu::Load     (1)
+    #     3 -> TitleMenu::Chapter2 (3)
+    # =========================================================================
+    title_frame_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("c_act", AinType(AIN_INT, -1, 0)),                                     # 3
+        _VarSpec("menu_id", AinType(AIN_INT, -1, 0)),                                   # 4
+    ]
+    TF_TEXT, TF_LINES, TF_SEQ, TF_ACT, TF_MENU = 0, 1, 2, 3, 4
+
+    cb.emit(OP_FUNC, FN_ON_TITLE_FRAME)
+    addr_title_frame = cb.pc
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+
+    # Guard m_sceneStack != -1
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, M_STITLE_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+
+    # If SceneTitle finished, release ref & write TITLE_IDLE
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, M_STITLE_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "tfr_abort")
+
+    # If another scene (e.g. SceneLoad or SceneClearPoint) is above SceneTitle, yield & mark IDLE
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, M_STITLE_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "tfr_active")
+    load_g(G_TITLE_WAIT)
+    cb.emit_jump(OP_IFZ, "tfr_ret")
+    set_g_int(G_TITLE_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_TITLE_IDLE)
+    cb.emit_jump(OP_JUMP, "tfr_ret")
+
+    cb.label("tfr_active")
+    load_g(G_TITLE_WAIT)
+    cb.emit_jump(OP_IFNZ, "tfr_poll")
+
+    # Wait 30 frames (~0.5s) on SceneTitle entry/return before publishing title_state.r10 + save_slots.r10
+    set_g_int(G_TITLE_TICK, lambda: (load_g(G_TITLE_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_TITLE_TICK)
+    cb.emit(OP_PUSH, 30)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_TITLE_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    set_g_int(G_TITLE_SEQ, lambda: (load_g(G_TITLE_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_DUMP_TITLE)
+    cb.emit(OP_CALLFUNC, FN_DUMP_SAVE_SLOTS)
+    set_g_int(G_TITLE_WAIT, lambda: cb.emit(OP_PUSH, 1))
+    cb.emit_jump(OP_JUMP, "tfr_ret")
+
+    # Poll title_cmd.r10 every 6 frames
+    cb.label("tfr_poll")
+    set_g_int(G_TITLE_TICK, lambda: (load_g(G_TITLE_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_TITLE_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    push_dir_plus(S_TITLE_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "tfr_ret")
+
+    set_l_str(TF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_TITLE_CMD)
+    load_l(TF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_TITLE_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(TF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(TF_LINES)
+    load_l(TF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(TF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+
+    set_l_int(
+        TF_SEQ,
+        lambda: (load_l(TF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        TF_ACT,
+        lambda: (load_l(TF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(TF_SEQ)
+    load_g(G_TITLE_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "tfr_ret")
+
+    # Map action_code -> TitleMenu enum (1->0 Chapter1, 2->1 Load, 3->3 Chapter2)
+    set_l_int(TF_MENU, lambda: cb.emit(OP_PUSH, -1))
+    load_l(TF_ACT)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "tfr_chk_act2")
+    set_l_int(TF_MENU, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit_jump(OP_JUMP, "tfr_dispatch")
+    cb.label("tfr_chk_act2")
+    load_l(TF_ACT)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "tfr_chk_act3")
+    set_l_int(TF_MENU, lambda: cb.emit(OP_PUSH, 1))
+    cb.emit_jump(OP_JUMP, "tfr_dispatch")
+    cb.label("tfr_chk_act3")
+    load_l(TF_ACT)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "tfr_ret")
+    set_l_int(TF_MENU, lambda: cb.emit(OP_PUSH, 3))
+
+    cb.label("tfr_dispatch")
+    set_g_int(G_TITLE_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_TITLE_IDLE)
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, FN_STITLE_ONCLICK)
+    load_l(TF_MENU)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("tfr_abort")
+    set_g_int(G_TITLE_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+    clear_ref_g(G_TITLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_TITLE_IDLE)
+
+    cb.label("tfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_TITLE_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_title_frame, "AutoRPG_OnTitleFrame", AinType(AIN_VOID, -1, 0), 0, title_frame_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 34: AutoRPG_WriteCpIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_CP_IDLE)
+    addr_cp_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CP_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "cpidle_done")
+    tf_write_s(S_CP_IDLE)
+    tf_write_int(lambda: load_g(G_CP_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CP_FILE)
+    push_dir_plus(S_CP_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("cpidle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_CP_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_cp_idle, "AutoRPG_WriteCpIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 35: AutoRPG_DumpCpState() -> void
+    #   CP_HEADER\t<seq>\t<avail_points>\t<start_type>
+    #   CP_OPT\t<index>\t<cost>\t<is_selected>\t<is_enabled>\t<name>\t<desc>
+    #   END
+    # =========================================================================
+    cp_dump_locals = [
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                                 # 0
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                                 # 1
+        _VarSpec("avail", AinType(AIN_INT, -1, 0)),                                             # 2
+        _VarSpec("is_sel", AinType(AIN_INT, -1, 0)),                                            # 3
+        _VarSpec("r_arr", AinType(80, -1, 1, AinType(AIN_REF_STRUCT, ST_CP_BONUS, 0))),         # 4
+        _VarSpec("r_cpb", AinType(AIN_REF_STRUCT, ST_CP_BONUS, 0)),                             # 5
+    ]
+    CP_I, CP_N, CP_AVAIL, CP_SEL, CP_ARR, CP_OBJ = 0, 1, 2, 3, 4, 5
+
+    cb.emit(OP_FUNC, FN_DUMP_CP)
+    addr_dump_cp = cb.pc
+    load_g(G_CP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpdump_exit")
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CP_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "cpdump_exit")
+
+    set_l_int(CP_AVAIL, lambda: emit_method0_on_g(G_CP, FN_SCP_PT_UNUSED))
+    tf_write_s(S_CP_HDR)
+    tf_write_int(lambda: load_g(G_CP_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_l(CP_AVAIL))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: emit_method0_on_g(G_CP, FN_SCP_START_TYPE))
+    tf_write_s(S_NL)
+
+    store_owned_ref_l(CP_ARR, lambda: emit_method0_on_g(G_CP_BONUS, FN_CPB_BONUS))
+    set_l_int(
+        CP_N,
+        lambda: (load_l(CP_ARR), cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)),
+    )
+    set_l_int(CP_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("cpopt_loop")
+    load_l(CP_I)
+    load_l(CP_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "cpopt_end")
+    store_owned_ref_l(
+        CP_OBJ,
+        lambda: (load_l(CP_ARR), load_l(CP_I), cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT)),
+    )
+    load_l(CP_OBJ)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpopt_next")
+    set_l_int(CP_SEL, lambda: emit_method0_on_l(CP_OBJ, FN_CPB_IS_USE))
+    tf_write_s(S_CP_OPT)
+    tf_write_int(lambda: load_l(CP_I))
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 1))  # Every ClearPointBonus costs 1 CP (verified in PointUnused::get)
+    tf_write_s(S_TAB)
+    tf_write_int(lambda: load_l(CP_SEL))
+    tf_write_s(S_TAB)
+    # is_enabled = (is_selected != 0 || avail > 0) ? 1 : 0
+    load_l(CP_SEL)
+    cb.emit_jump(OP_IFNZ, "cpopt_en1")
+    load_l(CP_AVAIL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFNZ, "cpopt_en1")
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    cb.emit_jump(OP_JUMP, "cpopt_en_done")
+    cb.label("cpopt_en1")
+    tf_write_int(lambda: cb.emit(OP_PUSH, 1))
+    cb.label("cpopt_en_done")
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(CP_OBJ, FN_CPB_NAME))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: emit_method0_on_l(CP_OBJ, FN_CPB_DESC))
+    tf_write_s(S_NL)
+    cb.label("cpopt_next")
+    clear_ref_l(CP_OBJ)
+    set_l_int(CP_I, lambda: (load_l(CP_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "cpopt_loop")
+    cb.label("cpopt_end")
+    clear_ref_l(CP_ARR)
+
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CP_FILE)
+    push_dir_plus(S_CP_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+
+    cb.label("cpdump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_CP)
+    func_entries.append(
+        _pack_func_entry(addr_dump_cp, "AutoRPG_DumpCpState", AinType(AIN_VOID, -1, 0), 0, cp_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 36: AutoRPG_OnCpFrame() -> void
+    #   Reads cp_cmd.r10:
+    #     line 0: <seq>
+    #     line 1: <toggle_count>
+    #     lines 2 .. 2+toggle_count-1: <index>
+    #     line 2+toggle_count: <confirm_flag> (1=Close(false) start, 0=toggle only)
+    # =========================================================================
+    cp_frame_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("t_cnt", AinType(AIN_INT, -1, 0)),                                     # 3
+        _VarSpec("k", AinType(AIN_INT, -1, 0)),                                         # 4
+        _VarSpec("idx", AinType(AIN_INT, -1, 0)),                                       # 5
+        _VarSpec("n_btn", AinType(AIN_INT, -1, 0)),                                     # 6
+        _VarSpec("confirm", AinType(AIN_INT, -1, 0)),                                   # 7
+        _VarSpec("r_btn", AinType(AIN_REF_STRUCT, ST_CP_BTN, 0)),                       # 8
+    ]
+    CPF_TEXT, CPF_LINES, CPF_SEQ, CPF_TCNT, CPF_K = 0, 1, 2, 3, 4
+    CPF_IDX, CPF_NBTN, CPF_CONF, CPF_BTN = 5, 6, 7, 8
+
+    cb.emit(OP_FUNC, FN_ON_CP_FRAME)
+    addr_cp_frame = cb.pc
+    load_g(G_CP)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    load_g(G_CP)
+    cb.emit(OP_PUSH, M_SCP_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    load_g(G_CP)
+    cb.emit(OP_PUSH, M_SCP_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "cpfr_abort")
+
+    load_g(G_CP)
+    cb.emit(OP_PUSH, M_SCP_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "cpfr_active")
+    load_g(G_CP_WAIT)
+    cb.emit_jump(OP_IFZ, "cpfr_ret")
+    set_g_int(G_CP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_CP_IDLE)
+    cb.emit_jump(OP_JUMP, "cpfr_ret")
+
+    cb.label("cpfr_active")
+    set_l_int(
+        CPF_NBTN,
+        lambda: (
+            load_g(G_CP),
+            cb.emit(OP_PUSH, M_SCP_BUTTONS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT),
+        ),
+    )
+    load_l(CPF_NBTN)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LTE)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    load_g(G_CP_WAIT)
+    cb.emit_jump(OP_IFNZ, "cpfr_poll")
+
+    set_g_int(G_CP_TICK, lambda: (load_g(G_CP_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_CP_TICK)
+    cb.emit(OP_PUSH, 15)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_CP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    set_g_int(G_CP_SEQ, lambda: (load_g(G_CP_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_DUMP_CP)
+    set_g_int(G_CP_WAIT, lambda: cb.emit(OP_PUSH, 1))
+    cb.emit_jump(OP_JUMP, "cpfr_ret")
+
+    cb.label("cpfr_poll")
+    set_g_int(G_CP_TICK, lambda: (load_g(G_CP_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_CP_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    push_dir_plus(S_CP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "cpfr_ret")
+
+    set_l_str(CPF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_CP_CMD)
+    load_l(CPF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_CP_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(CPF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(CPF_LINES)
+    load_l(CPF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(CPF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    set_l_int(
+        CPF_SEQ,
+        lambda: (load_l(CPF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        CPF_TCNT,
+        lambda: (load_l(CPF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(CPF_SEQ)
+    load_g(G_CP_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    load_l(CPF_TCNT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+    load_l(CPF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    load_l(CPF_TCNT)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_ADD)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_ret")
+
+    # Apply requested toggles via native ClearPointBonusButton toggle lambda
+    set_l_int(CPF_K, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("cpfr_tloop")
+    load_l(CPF_K)
+    load_l(CPF_TCNT)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "cpfr_tdone")
+    set_l_int(
+        CPF_IDX,
+        lambda: (
+            load_l(CPF_LINES),
+            load_l(CPF_K),
+            cb.emit(OP_PUSH, 2),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1),
+        ),
+    )
+    load_l(CPF_IDX)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "cpfr_tnext")
+    load_l(CPF_IDX)
+    load_l(CPF_NBTN)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFNZ, "cpfr_tnext")
+
+    store_owned_ref_l(
+        CPF_BTN,
+        lambda: (
+            load_g(G_CP),
+            cb.emit(OP_PUSH, M_SCP_BUTTONS),
+            cb.emit(OP_REF),
+            load_l(CPF_IDX),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_STRUCT),
+        ),
+    )
+    load_l(CPF_BTN)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpfr_tnext")
+
+    # Guard CP budget: if bonus is currently unselected and PointUnused <= 0, skip
+    emit_member_on_l(CPF_BTN, M_CPBTN_BONUS)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "cpfr_tnext")
+    emit_member_on_l(CPF_BTN, M_CPBTN_BONUS)
+    cb.emit(OP_PUSH, FN_CPB_IS_USE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFNZ, "cpfr_do_toggle")
+    emit_method0_on_g(G_CP, FN_SCP_PT_UNUSED)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LTE)
+    cb.emit_jump(OP_IFNZ, "cpfr_tnext")
+
+    cb.label("cpfr_do_toggle")
+    emit_method0_on_l(CPF_BTN, FN_CP_BTN_TOGGLE)
+
+    cb.label("cpfr_tnext")
+    clear_ref_l(CPF_BTN)
+    set_l_int(CPF_K, lambda: (load_l(CPF_K), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "cpfr_tloop")
+
+    cb.label("cpfr_tdone")
+    set_l_int(
+        CPF_CONF,
+        lambda: (
+            load_l(CPF_LINES),
+            load_l(CPF_TCNT),
+            cb.emit(OP_PUSH, 2),
+            cb.emit(OP_ADD),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1),
+        ),
+    )
+    load_l(CPF_CONF)
+    cb.emit_jump(OP_IFZ, "cpfr_redump")
+
+    set_g_int(G_CP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_CP_IDLE)
+    load_g(G_CP)
+    cb.emit(OP_PUSH, FN_SCP_CLOSE)
+    cb.emit(OP_PUSH, 0)  # isCancel = false -> confirm & start
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("cpfr_redump")
+    set_g_int(G_CP_SEQ, lambda: (load_g(G_CP_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit(OP_CALLFUNC, FN_DUMP_CP)
+    cb.emit(OP_RETURN)
+
+    cb.label("cpfr_abort")
+    set_g_int(G_CP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    clear_ref_g(G_CP)
+    cb.emit(OP_CALLFUNC, FN_WRITE_CP_IDLE)
+
+    cb.label("cpfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_CP_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_cp_frame, "AutoRPG_OnCpFrame", AinType(AIN_VOID, -1, 0), 0, cp_frame_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 37: AutoRPG_WriteDialogIdle() -> void
+    # =========================================================================
+    cb.emit(OP_FUNC, FN_WRITE_DLG_IDLE)
+    addr_dlg_idle = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_DLG_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "didle_done")
+    tf_write_s(S_DLG_IDLE)
+    tf_write_int(lambda: load_g(G_DLG_SEQ))
+    tf_write_s(S_NL)
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_DLG_FILE)
+    push_dir_plus(S_DLG_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("didle_done")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_WRITE_DLG_IDLE)
+    func_entries.append(
+        _pack_func_entry(addr_dlg_idle, "AutoRPG_WriteDialogIdle", AinType(AIN_VOID, -1, 0), 0, [], enc)
+    )
+
+    # =========================================================================
+    # FN 38: AutoRPG_DumpDialogState(kind: int) -> void
+    #   kind: 1=adv_selection, 2=quest_adv_selection, 3=yes_no
+    #   DIALOG_HEADER\t<seq>\t<kind>[\t<caption>]
+    #   OPT\t<index>\t<label>
+    #   END
+    # =========================================================================
+    dlg_dump_locals = [
+        _VarSpec("kind", AinType(AIN_INT, -1, 0)),                                # 0 (arg)
+        _VarSpec("i", AinType(AIN_INT, -1, 0)),                                   # 1
+        _VarSpec("n", AinType(AIN_INT, -1, 0)),                                   # 2
+        _VarSpec("r_sel", AinType(AIN_REF_STRUCT, ST_QM_SELECTION, 0)),           # 3
+        _VarSpec("r_param", AinType(AIN_REF_STRUCT, ST_QM_PARAM, 0)),             # 4
+        _VarSpec("lbl", AinType(AIN_STRING, -1, 0)),                              # 5
+    ]
+    DD_KIND, DD_I, DD_N, DD_SEL, DD_PARAM, DD_LBL = 0, 1, 2, 3, 4, 5
+
+    cb.emit(OP_FUNC, FN_DUMP_DLG)
+    addr_dump_dlg = cb.pc
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_DLG_TMP)
+    cb.emit(OP_CALLHLL, HLL_TF_CREATE[0], HLL_TF_CREATE[1], -1)
+    cb.emit_jump(OP_IFZ, "ddump_exit")
+
+    # kind == 1: AdvSelection
+    load_l(DD_KIND)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "ddump_chk_qadv")
+    tf_write_s(S_DLG_HDR)
+    tf_write_int(lambda: load_g(G_DLG_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_s(S_DLG_KIND_ADV)
+    tf_write_s(S_NL)
+    set_l_int(
+        DD_N,
+        lambda: (
+            load_g(G_ADV_SEL),
+            cb.emit(OP_PUSH, M_ADVSEL_SELECTION),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING),
+        ),
+    )
+    set_l_int(DD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("dd_adv_loop")
+    load_l(DD_I)
+    load_l(DD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "ddump_finish")
+    tf_write_s(S_DLG_OPT)
+    tf_write_int(lambda: load_l(DD_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(
+        lambda: (
+            load_g(G_ADV_SEL),
+            cb.emit(OP_PUSH, M_ADVSEL_SELECTION),
+            cb.emit(OP_REF),
+            load_l(DD_I),
+            cb.emit(OP_REF),
+            cb.emit(OP_A_REF),
+        )
+    )
+    tf_write_s(S_NL)
+    set_l_int(DD_I, lambda: (load_l(DD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "dd_adv_loop")
+
+    # kind == 2: SceneAdvQuestSelection
+    cb.label("ddump_chk_qadv")
+    load_l(DD_KIND)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "ddump_chk_yesno")
+    tf_write_s(S_DLG_HDR)
+    tf_write_int(lambda: load_g(G_DLG_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_s(S_DLG_KIND_QADV)
+    tf_write_s(S_NL)
+    set_l_int(
+        DD_N,
+        lambda: (
+            load_g(G_ADV_QSEL),
+            cb.emit(OP_PUSH, M_ADVQSEL_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_QMSV_SELS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT),
+        ),
+    )
+    set_l_int(DD_I, lambda: cb.emit(OP_PUSH, 0))
+    cb.label("dd_qadv_loop")
+    load_l(DD_I)
+    load_l(DD_N)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFZ, "ddump_finish")
+    store_owned_ref_l(
+        DD_SEL,
+        lambda: (
+            load_g(G_ADV_QSEL),
+            cb.emit(OP_PUSH, M_ADVQSEL_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_QMSV_SELS),
+            cb.emit(OP_REF),
+            load_l(DD_I),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT),
+        ),
+    )
+    load_l(DD_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dd_qadv_next")
+    emit_method0_on_l(DD_SEL, FN_QMS_SELECTABLE)
+    cb.emit_jump(OP_IFZ, "dd_qadv_next")
+
+    set_l_str(DD_LBL, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    store_owned_ref_l(DD_PARAM, lambda: emit_method0_on_l(DD_SEL, FN_QMS_PARAM))
+    load_l(DD_PARAM)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dd_qadv_fallback")
+    set_l_str(DD_LBL, lambda: emit_method0_on_l(DD_PARAM, FN_QMP_GET_DESC))
+    cb.label("dd_qadv_fallback")
+    clear_ref_l(DD_PARAM)
+    load_l(DD_LBL)
+    cb.emit(OP_CALLHLL, HLL_STR_EMPTY[0], HLL_STR_EMPTY[1], -1)
+    cb.emit_jump(OP_IFZ, "dd_qadv_write")
+    set_l_str(DD_LBL, lambda: emit_method0_on_l(DD_SEL, FN_QMS_STORY))
+    cb.label("dd_qadv_write")
+    tf_write_s(S_DLG_OPT)
+    tf_write_int(lambda: load_l(DD_I))
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: (load_l(DD_LBL), cb.emit(OP_A_REF)))
+    tf_write_s(S_NL)
+    cb.label("dd_qadv_next")
+    clear_ref_l(DD_SEL)
+    set_l_int(DD_I, lambda: (load_l(DD_I), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    cb.emit_jump(OP_JUMP, "dd_qadv_loop")
+
+    # kind == 3: SceneYesNoDialog
+    cb.label("ddump_chk_yesno")
+    tf_write_s(S_DLG_HDR)
+    tf_write_int(lambda: load_g(G_DLG_SEQ))
+    tf_write_s(S_TAB)
+    tf_write_s(S_DLG_KIND_YESNO)
+    tf_write_s(S_TAB)
+    tf_write_clean(lambda: (load_g(G_YESNO_CAPTION), cb.emit(OP_A_REF)))
+    tf_write_s(S_NL)
+    tf_write_s(S_DLG_OPT)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 0))
+    tf_write_s(S_TAB)
+    tf_write_s(S_YES_LABEL)
+    tf_write_s(S_NL)
+    tf_write_s(S_DLG_OPT)
+    tf_write_int(lambda: cb.emit(OP_PUSH, 1))
+    tf_write_s(S_TAB)
+    tf_write_s(S_NO_LABEL)
+    tf_write_s(S_NL)
+
+    cb.label("ddump_finish")
+    tf_write_s(S_END)
+    cb.emit(OP_CALLHLL, HLL_TF_CLOSE[0], HLL_TF_CLOSE[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_DLG_FILE)
+    push_dir_plus(S_DLG_TMP)
+    cb.emit(OP_CALLHLL, HLL_FO_COPY[0], HLL_FO_COPY[1], -1)
+    cb.emit(OP_POP)
+    cb.label("ddump_exit")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_DUMP_DLG)
+    func_entries.append(
+        _pack_func_entry(addr_dump_dlg, "AutoRPG_DumpDialogState", AinType(AIN_VOID, -1, 0), 1, dlg_dump_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 39: AutoRPG_OnDialogFrame() -> void
+    #   Monitors SceneYesNoDialog, SceneAdvQuestSelection, and g_advSelection.
+    #   Exports dialog_state.r10 and dispatches validated dialog_cmd.r10 clicks.
+    # =========================================================================
+    dlg_frame_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("cur_kind", AinType(AIN_INT, -1, 0)),                                  # 2
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 3
+        _VarSpec("c_opt", AinType(AIN_INT, -1, 0)),                                     # 4
+        _VarSpec("n_opts", AinType(AIN_INT, -1, 0)),                                    # 5
+        _VarSpec("branch_id", AinType(AIN_INT, -1, 0)),                                 # 6
+        _VarSpec("r_sel", AinType(AIN_REF_STRUCT, ST_QM_SELECTION, 0)),                 # 7
+    ]
+    DF_TEXT, DF_LINES, DF_KIND, DF_SEQ, DF_OPT, DF_NOPTS, DF_BR, DF_SEL = 0, 1, 2, 3, 4, 5, 6, 7
+
+    cb.emit(OP_FUNC, FN_ON_DLG_FRAME)
+    addr_dlg_frame = cb.pc
+    set_l_int(DF_KIND, lambda: cb.emit(OP_PUSH, 0))
+
+    # Release finished SceneYesNoDialog / SceneAdvQuestSelection refs eagerly
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_chk_qsel_fin")
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, M_YESNO_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_chk_qsel_fin")
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, M_YESNO_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "dfr_chk_yesno_act")
+    clear_ref_g(G_YESNO)
+    cb.emit_jump(OP_JUMP, "dfr_chk_qsel_fin")
+    cb.label("dfr_chk_yesno_act")
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, M_YESNO_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "dfr_chk_qsel_fin")
+    set_l_int(DF_KIND, lambda: cb.emit(OP_PUSH, 3))
+
+    cb.label("dfr_chk_qsel_fin")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_chk_advsel")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, M_ADVQSEL_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_chk_advsel")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, M_ADVQSEL_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_FINISH)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "dfr_chk_qsel_act")
+    clear_ref_g(G_ADV_QSEL)
+    cb.emit_jump(OP_JUMP, "dfr_chk_advsel")
+    cb.label("dfr_chk_qsel_act")
+    load_l(DF_KIND)
+    cb.emit_jump(OP_IFNZ, "dfr_chk_advsel")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, M_ADVQSEL_STACK)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, FN_SS_IS_ACTIVE)
+    cb.emit(OP_CALLMETHOD, 0)
+    cb.emit_jump(OP_IFZ, "dfr_chk_advsel")
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, M_ADVQSEL_VIEW)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, M_QMSV_SELS)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFZ, "dfr_chk_advsel")
+    set_l_int(DF_KIND, lambda: cb.emit(OP_PUSH, 2))
+
+    cb.label("dfr_chk_advsel")
+    load_l(DF_KIND)
+    cb.emit_jump(OP_IFNZ, "dfr_state")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_state")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_SELECTED)
+    cb.emit(OP_REF)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "dfr_state")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_BUTTON)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRUCT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LTE)
+    cb.emit_jump(OP_IFNZ, "dfr_state")
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, M_ADVSEL_SELECTION)
+    cb.emit(OP_REF)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LTE)
+    cb.emit_jump(OP_IFNZ, "dfr_state")
+    set_l_int(DF_KIND, lambda: cb.emit(OP_PUSH, 1))
+
+    # State machine
+    cb.label("dfr_state")
+    load_l(DF_KIND)
+    cb.emit_jump(OP_IFNZ, "dfr_has_kind")
+    load_g(G_DLG_KIND)
+    cb.emit_jump(OP_IFZ, "dfr_ret")
+    set_g_int(G_DLG_KIND, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_DLG_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_DLG_IDLE)
+    cb.emit_jump(OP_JUMP, "dfr_ret")
+
+    cb.label("dfr_has_kind")
+    load_l(DF_KIND)
+    load_g(G_DLG_KIND)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_poll")
+
+    # New dialog appeared: wait 12 frames (~0.2s) for fade-in before dumping
+    set_g_int(G_DLG_TICK, lambda: (load_g(G_DLG_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_DLG_TICK)
+    cb.emit(OP_PUSH, 12)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    set_g_int(G_DLG_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_DLG_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+    set_g_int(G_DLG_SEQ, lambda: (load_g(G_DLG_SEQ), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    set_g_int(G_DLG_KIND, lambda: load_l(DF_KIND))
+    load_l(DF_KIND)
+    cb.emit(OP_CALLFUNC, FN_DUMP_DLG)
+    cb.emit_jump(OP_JUMP, "dfr_ret")
+
+    # Poll dialog_cmd.r10 every 6 frames
+    cb.label("dfr_poll")
+    set_g_int(G_DLG_TICK, lambda: (load_g(G_DLG_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_DLG_TICK)
+    cb.emit(OP_PUSH, 6)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    set_g_int(G_DLG_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    push_dir_plus(S_DLG_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "dfr_ret")
+
+    set_l_str(DF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_DLG_CMD)
+    load_l(DF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_DLG_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(DF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(DF_LINES)
+    load_l(DF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(DF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+
+    set_l_int(
+        DF_SEQ,
+        lambda: (load_l(DF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        DF_OPT,
+        lambda: (load_l(DF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    load_l(DF_SEQ)
+    load_g(G_DLG_SEQ)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    load_l(DF_SEQ)
+    load_g(G_DLG_LAST_CMD)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+
+    # Dispatch according to cur_kind with strict bounds checks
+    load_l(DF_KIND)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "dfr_disp_qadv")
+    # kind 1: AdvSelection@OnClick(option_index)
+    set_l_int(
+        DF_NOPTS,
+        lambda: (
+            load_g(G_ADV_SEL),
+            cb.emit(OP_PUSH, M_ADVSEL_SELECTION),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING),
+        ),
+    )
+    load_l(DF_OPT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    load_l(DF_OPT)
+    load_l(DF_NOPTS)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    set_g_int(G_DLG_LAST_CMD, lambda: load_l(DF_SEQ))
+    set_g_int(G_DLG_KIND, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_DLG_IDLE)
+    load_g(G_ADV_SEL)
+    cb.emit(OP_PUSH, FN_ADVSEL_ONCLICK)
+    load_l(DF_OPT)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("dfr_disp_qadv")
+    load_l(DF_KIND)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "dfr_disp_yesno")
+    # kind 2: SceneAdvQuestSelection@OnClick(m_selections[opt].BranchType::get())
+    set_l_int(
+        DF_NOPTS,
+        lambda: (
+            load_g(G_ADV_QSEL),
+            cb.emit(OP_PUSH, M_ADVQSEL_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_QMSV_SELS),
+            cb.emit(OP_REF),
+            cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_REF_STRUCT),
+        ),
+    )
+    load_l(DF_OPT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    load_l(DF_OPT)
+    load_l(DF_NOPTS)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    store_owned_ref_l(
+        DF_SEL,
+        lambda: (
+            load_g(G_ADV_QSEL),
+            cb.emit(OP_PUSH, M_ADVQSEL_VIEW),
+            cb.emit(OP_REF),
+            cb.emit(OP_PUSH, M_QMSV_SELS),
+            cb.emit(OP_REF),
+            load_l(DF_OPT),
+            cb.emit(OP_CALLHLL, HLL_ARR_AT[0], HLL_ARR_AT[1], AIN_REF_STRUCT),
+        ),
+    )
+    load_l(DF_SEL)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "dfr_qadv_fail")
+    emit_method0_on_l(DF_SEL, FN_QMS_SELECTABLE)
+    cb.emit_jump(OP_IFZ, "dfr_qadv_fail")
+    set_l_int(DF_BR, lambda: emit_method0_on_l(DF_SEL, FN_QMS_BRANCH))
+    clear_ref_l(DF_SEL)
+    set_g_int(G_DLG_LAST_CMD, lambda: load_l(DF_SEQ))
+    set_g_int(G_DLG_KIND, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_DLG_IDLE)
+    load_g(G_ADV_QSEL)
+    cb.emit(OP_PUSH, FN_ADV_QSEL_ONCLICK)
+    load_l(DF_BR)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+    cb.label("dfr_qadv_fail")
+    clear_ref_l(DF_SEL)
+    cb.emit_jump(OP_JUMP, "dfr_ret")
+
+    cb.label("dfr_disp_yesno")
+    # kind 3: SceneYesNoDialog@OnClick(0=ButtonYes | 1=ButtonNo)
+    load_l(DF_OPT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    load_l(DF_OPT)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_GT)
+    cb.emit_jump(OP_IFNZ, "dfr_ret")
+    set_g_int(G_DLG_LAST_CMD, lambda: load_l(DF_SEQ))
+    set_g_int(G_DLG_KIND, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_DLG_IDLE)
+    load_g(G_YESNO)
+    cb.emit(OP_PUSH, FN_YESNO_ONCLICK)
+    load_l(DF_OPT)
+    cb.emit(OP_CALLMETHOD, 1)
+    cb.emit(OP_RETURN)
+
+    cb.label("dfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_DLG_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_dlg_frame, "AutoRPG_OnDialogFrame", AinType(AIN_VOID, -1, 0), 0, dlg_frame_locals, enc)
+    )
+
+    # =========================================================================
+    # FN 40 (PATCH_MARKER_FUNC): AutoRPG_OnSaveFrame() -> void
+    #   Polls `.autorpg_bridge/save_cmd.r10` (3 lines: seq, op[1=save,2=load,3=refresh], slot)
+    #   Consumes command file + records seq BEFORE executing so save/load can never double-fire.
+    # =========================================================================
+    save_frame_locals = [
+        _VarSpec("cmd_text", AinType(AIN_STRING, -1, 0)),                               # 0
+        _VarSpec("lines", AinType(AIN_ARRAY, -1, 1, AinType(AIN_STRING, -1, 0))),       # 1
+        _VarSpec("c_seq", AinType(AIN_INT, -1, 0)),                                     # 2
+        _VarSpec("c_op", AinType(AIN_INT, -1, 0)),                                      # 3
+        _VarSpec("c_slot", AinType(AIN_INT, -1, 0)),                                    # 4
+        _VarSpec("r_info", AinType(AIN_REF_STRUCT, ST_SAVE_OBJ_INFO, 0)),               # 5
+    ]
+    SF_TEXT, SF_LINES, SF_SEQ, SF_OP, SF_SLOT, SF_INFO = 0, 1, 2, 3, 4, 5
+
+    cb.emit(OP_FUNC, FN_ON_SAVE_FRAME)
+    addr_save_frame = cb.pc
+
+    # One-time boot sentinel init so seq=0 is never mistaken for already-consumed
+    load_g(G_SAVE_BOOT)
+    cb.emit_jump(OP_IFNZ, "sfr_tick")
+    set_g_int(G_SAVE_BOOT, lambda: cb.emit(OP_PUSH, 1))
+    set_g_int(G_SAVE_LAST_CMD, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_DLG_LAST_CMD, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_OP_SEQ, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_OP_OK, lambda: cb.emit(OP_PUSH, -1))
+    set_g_int(G_SAVE_LAST_MAP_SEQ, lambda: cb.emit(OP_PUSH, -1))
+
+    cb.label("sfr_tick")
+    set_g_int(G_SAVE_TICK, lambda: (load_g(G_SAVE_TICK), cb.emit(OP_PUSH, 1), cb.emit(OP_ADD)))
+    load_g(G_SAVE_TICK)
+    cb.emit(OP_PUSH, 10)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "sfr_ret")
+    set_g_int(G_SAVE_TICK, lambda: cb.emit(OP_PUSH, 0))
+
+    cb.emit(OP_CALLFUNC, FN_ENSURE_DIR)
+    push_dir_plus(S_SAVE_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_EXIST[0], HLL_FO_EXIST[1], -1)
+    cb.emit_jump(OP_IFZ, "sfr_ret")
+
+    # Read & immediately delete save_cmd.r10 before any action
+    set_l_str(SF_TEXT, lambda: cb.emit(OP_S_PUSH, S_EMPTY))
+    push_dir_plus(S_SAVE_CMD)
+    load_l(SF_TEXT)
+    cb.emit(OP_CALLHLL, HLL_TF_READALL[0], HLL_TF_READALL[1], -1)
+    cb.emit(OP_POP)
+    push_dir_plus(S_SAVE_CMD)
+    cb.emit(OP_CALLHLL, HLL_FO_DELETE[0], HLL_FO_DELETE[1], -1)
+    cb.emit(OP_POP)
+
+    load_l(SF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_FREE[0], HLL_ARR_FREE[1], AIN_STRING)
+    load_l(SF_LINES)
+    load_l(SF_TEXT)
+    cb.emit(OP_A_REF)
+    cb.emit(OP_S_PUSH, S_NL)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_CALLFUNC, FN_SPLIT_TOKEN)
+
+    load_l(SF_LINES)
+    cb.emit(OP_CALLHLL, HLL_ARR_NUMOF[0], HLL_ARR_NUMOF[1], AIN_STRING)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "sfr_ret")
+
+    set_l_int(
+        SF_SEQ,
+        lambda: (load_l(SF_LINES), cb.emit(OP_PUSH, 0), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        SF_OP,
+        lambda: (load_l(SF_LINES), cb.emit(OP_PUSH, 1), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+    set_l_int(
+        SF_SLOT,
+        lambda: (load_l(SF_LINES), cb.emit(OP_PUSH, 2), cb.emit(OP_REF), cb.emit(OP_CALLHLL, HLL_STR_INT[0], HLL_STR_INT[1], -1)),
+    )
+
+    # Deduplicate by seq so a command can never be replayed
+    load_l(SF_SEQ)
+    load_g(G_SAVE_LAST_CMD)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sfr_ret")
+    set_g_int(G_SAVE_LAST_CMD, lambda: load_l(SF_SEQ))
+
+    # op == 3 -> refresh save_slots.r10
+    load_l(SF_OP)
+    cb.emit(OP_PUSH, 3)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "sfr_chk_save")
+    cb.emit(OP_CALLFUNC, FN_DUMP_SAVE_SLOTS)
+    cb.emit(OP_RETURN)
+
+    # op == 1 -> save to slot (strictly requires can_save == 1 and 0 <= slot < 999)
+    cb.label("sfr_chk_save")
+    load_l(SF_OP)
+    cb.emit(OP_PUSH, 1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "sfr_chk_load")
+    set_g_int(G_SAVE_LAST_OP_SEQ, lambda: load_l(SF_SEQ))
+    set_g_int(G_SAVE_LAST_OP_OK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_CAN_SAVE_NOW)
+    cb.emit_jump(OP_IFZ, "sfr_refresh_and_ret")
+    load_l(SF_SLOT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "sfr_refresh_and_ret")
+    load_l(SF_SLOT)
+    cb.emit(OP_PUSH, 999)
+    cb.emit(OP_GTE)
+    cb.emit_jump(OP_IFNZ, "sfr_refresh_and_ret")
+    store_owned_ref_l(
+        SF_INFO,
+        lambda: (load_l(SF_SLOT), cb.emit(OP_CALLFUNC, FN_LS_CREATE_INFO)),
+    )
+    load_l(SF_INFO)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFNZ, "sfr_refresh_and_ret")
+    # Preserve LocalSave::Save bool return value -> G_SAVE_LAST_OP_OK (1=ok, 0=fail)
+    set_g_int(
+        G_SAVE_LAST_OP_OK,
+        lambda: (load_l(SF_INFO), cb.emit(OP_CALLFUNC, FN_LS_SAVE)),
+    )
+    clear_ref_l(SF_INFO)
+    cb.label("sfr_refresh_and_ret")
+    cb.emit(OP_CALLFUNC, FN_DUMP_SAVE_SLOTS)
+    cb.emit(OP_RETURN)
+
+    # op == 2 -> load from slot (requires slot >= 0, LocalSave::IsExist(slot) != 0, and safe load point)
+    cb.label("sfr_chk_load")
+    load_l(SF_OP)
+    cb.emit(OP_PUSH, 2)
+    cb.emit(OP_EQUALE)
+    cb.emit_jump(OP_IFZ, "sfr_ret")
+    set_g_int(G_SAVE_LAST_OP_SEQ, lambda: load_l(SF_SEQ))
+    set_g_int(G_SAVE_LAST_OP_OK, lambda: cb.emit(OP_PUSH, 0))
+    load_l(SF_SLOT)
+    cb.emit(OP_PUSH, 0)
+    cb.emit(OP_LT)
+    cb.emit_jump(OP_IFNZ, "sfr_refresh_and_ret")
+    load_l(SF_SLOT)
+    cb.emit(OP_CALLFUNC, FN_LS_IS_EXIST)
+    cb.emit_jump(OP_IFZ, "sfr_refresh_and_ret")
+    # Allow ResetLoadManager::Run in SceneTitle or any safe frame
+    load_g(G_TITLE)
+    cb.emit(OP_PUSH, -1)
+    cb.emit(OP_NOTE)
+    cb.emit_jump(OP_IFNZ, "sfr_do_load")
+    cb.emit(OP_CALLFUNC, FN_CAN_SAVE_NOW)
+    cb.emit_jump(OP_IFNZ, "sfr_do_load")
+    for g_ready in (G_WAITING, G_MAP_WAIT, G_BINFO_WAIT, G_CARD_WAIT):
+        load_g(g_ready)
+        cb.emit_jump(OP_IFNZ, "sfr_do_load")
+    cb.emit_jump(OP_JUMP, "sfr_refresh_and_ret")
+
+    cb.label("sfr_do_load")
+    set_g_int(G_SAVE_LAST_OP_OK, lambda: cb.emit(OP_PUSH, 1))
+    # Clear all global scene references & wait flags and write IDLE snapshots before system.Reset()
+    for g_scene in (
+        G_TITLE,
+        G_BATTLE,
+        G_QUESTMAP,
+        G_CP,
+        G_ADV,
+        G_YESNO,
+        G_ADV_QSEL,
+        G_RESULT,
+        G_GETCARD,
+        G_BINFO,
+        G_NEWCARD,
+        G_MAPCARD,
+        G_SUMMARY,
+    ):
+        clear_ref_g(g_scene)
+    for g_flag in (
+        G_WAITING,
+        G_TITLE_WAIT,
+        G_MAP_WAIT,
+        G_CP_WAIT,
+        G_CARD_WAIT,
+        G_BINFO_WAIT,
+        G_DLG_KIND,
+        G_ADV_AUTOSKIP,
+        G_ADV_UNREAD_SKIP,
+    ):
+        set_g_int(g_flag, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_CALLFUNC, FN_WRITE_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_TITLE_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_MAP_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_CP_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_DLG_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_CARD_IDLE)
+    cb.emit(OP_CALLFUNC, FN_WRITE_BINFO_IDLE)
+    load_l(SF_SLOT)
+    cb.emit(OP_CALLFUNC, FN_RESET_LOAD_RUN)
+    cb.emit(OP_RETURN)
+
+    cb.label("sfr_ret")
+    cb.emit(OP_RETURN)
+    cb.emit(OP_ENDFUNC, FN_ON_SAVE_FRAME)
+    func_entries.append(
+        _pack_func_entry(addr_save_frame, PATCH_MARKER_FUNC, AinType(AIN_VOID, -1, 0), 0, save_frame_locals, enc)
     )
 
     # =========================================================================
@@ -4718,7 +6574,72 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     set_g_int(G_ADV_TICK, lambda: cb.emit(OP_PUSH, 0))
     cb.emit(OP_JUMP, sadv0_addr + 14)
 
-    # Finalize appended code & apply all 16 exact 6-byte JUMP patches
+    # 17. SceneTitle@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    stitle0_addr = ain.functions[FN_STITLE_CTOR].address
+    expected_stitle0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_STITLE_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[stitle0_addr : stitle0_addr + 14]) != expected_stitle0:
+        raise ValueError(f"Unexpected SceneTitle@0 prologue at 0x{stitle0_addr:x}")
+    stitle0_patch_addr = stitle0_addr + 8
+    tramp_stitle0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_TITLE, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_TITLE_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_TITLE_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, stitle0_addr + 14)
+
+    # 18. SceneClearPoint@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    scp0_addr = ain.functions[FN_SCP_CTOR].address
+    expected_scp0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_SCP_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[scp0_addr : scp0_addr + 14]) != expected_scp0:
+        raise ValueError(f"Unexpected SceneClearPoint@0 prologue at 0x{scp0_addr:x}")
+    scp0_patch_addr = scp0_addr + 8
+    tramp_scp0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_CP, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_int(G_CP_WAIT, lambda: cb.emit(OP_PUSH, 0))
+    set_g_int(G_CP_TICK, lambda: cb.emit(OP_PUSH, 0))
+    cb.emit(OP_JUMP, scp0_addr + 14)
+
+    # 19. SceneAdvQuestSelection@0 prologue (`CALLMETHOD 0` calling @2 at +8)
+    saqs0_addr = ain.functions[FN_ADV_QSEL_CTOR].address
+    expected_saqs0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_ADV_QSEL_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[saqs0_addr : saqs0_addr + 14]) != expected_saqs0:
+        raise ValueError(f"Unexpected SceneAdvQuestSelection@0 prologue at 0x{saqs0_addr:x}")
+    saqs0_patch_addr = saqs0_addr + 8
+    tramp_saqs0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_ADV_QSEL, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    cb.emit(OP_JUMP, saqs0_addr + 14)
+
+    # 20. SceneYesNoDialog@0 prologue (`CALLMETHOD 0` calling @2 at +8; captures local[1] caption)
+    syn0_addr = ain.functions[FN_YESNO_CTOR].address
+    expected_syn0 = (
+        struct.pack("<H", OP_PUSHSTRUCTPAGE)
+        + struct.pack("<Hi", OP_PUSH, FN_YESNO_INIT2)
+        + struct.pack("<Hi", OP_CALLMETHOD, 0)
+    )
+    if bytes(orig_code[syn0_addr : syn0_addr + 14]) != expected_syn0:
+        raise ValueError(f"Unexpected SceneYesNoDialog@0 prologue at 0x{syn0_addr:x}")
+    syn0_patch_addr = syn0_addr + 8
+    tramp_syn0 = cb.pc
+    cb.emit(OP_CALLMETHOD, 0)
+    store_borrowed_ref_g(G_YESNO, lambda: cb.emit(OP_PUSHSTRUCTPAGE))
+    set_g_str(G_YESNO_CAPTION, lambda: (load_l(1), cb.emit(OP_A_REF)))
+    cb.emit(OP_JUMP, syn0_addr + 14)
+
+    # Finalize appended code & apply all 20 exact 6-byte JUMP patches
     appended_code = cb.finalize()
     struct.pack_into("<Hi", orig_code, sb0_patch_addr, OP_JUMP, tramp_sb0)
     struct.pack_into("<Hi", orig_code, sel_patch_addr, OP_JUMP, tramp_sel)
@@ -4736,6 +6657,10 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
     struct.pack_into("<Hi", orig_code, smc0_patch_addr, OP_JUMP, tramp_smc0)
     struct.pack_into("<Hi", orig_code, ssum0_patch_addr, OP_JUMP, tramp_ssum0)
     struct.pack_into("<Hi", orig_code, sadv0_patch_addr, OP_JUMP, tramp_sadv0)
+    struct.pack_into("<Hi", orig_code, stitle0_patch_addr, OP_JUMP, tramp_stitle0)
+    struct.pack_into("<Hi", orig_code, scp0_patch_addr, OP_JUMP, tramp_scp0)
+    struct.pack_into("<Hi", orig_code, saqs0_patch_addr, OP_JUMP, tramp_saqs0)
+    struct.pack_into("<Hi", orig_code, syn0_patch_addr, OP_JUMP, tramp_syn0)
     new_code = bytes(orig_code) + appended_code
 
     # Strict whitelist bytecode validation on all appended instructions & jump targets
@@ -4824,5 +6749,9 @@ def patch_rance10_battle_hooks(plain: bytes) -> Tuple[bytes, Dict[str, object]]:
             "SceneQuestMapGetCardDialog@0": hex(smc0_patch_addr),
             "SceneSummary@0": hex(ssum0_patch_addr),
             "SceneAdv@0": hex(sadv0_patch_addr),
+            "SceneTitle@0": hex(stitle0_patch_addr),
+            "SceneClearPoint@0": hex(scp0_patch_addr),
+            "SceneAdvQuestSelection@0": hex(saqs0_patch_addr),
+            "SceneYesNoDialog@0": hex(syn0_patch_addr),
         },
     }

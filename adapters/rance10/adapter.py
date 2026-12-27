@@ -925,6 +925,175 @@ def parse_r10_battle_info_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_r10_title_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/title_state.r10` emitted by SceneTitle hook."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] == "TITLE_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "active": False, "awaiting_title": False}
+    if first[0] != "TITLE_HEADER" or len(first) < 3:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    return {
+        "seq": _i(first[1]),
+        "active": True,
+        "awaiting_title": True,
+        "has_cp_bonus": _i(first[2]) != 0,
+    }
+
+
+def parse_r10_cp_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/cp_state.r10` emitted by SceneClearPoint hook."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] == "CP_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "active": False, "awaiting_cp": False}
+    if first[0] != "CP_HEADER" or len(first) < 4:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    options: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "CP_OPT" and len(parts) >= 7:
+            sel = _i(parts[3]) != 0
+            en = _i(parts[4]) != 0
+            options.append(
+                {
+                    "index": _i(parts[1]),
+                    "cost": _i(parts[2], 1),
+                    "selected": sel,
+                    "enabled": en,
+                    "is_selected": sel,
+                    "is_enabled": en,
+                    "name": _strip_r10_tags(parts[5]),
+                    "desc": _strip_r10_tags(parts[6]),
+                }
+            )
+
+    return {
+        "seq": _i(first[1]),
+        "active": True,
+        "awaiting_cp": True,
+        "avail_points": _i(first[2]),
+        "start_type": _i(first[3]),
+        "options": options,
+    }
+
+
+def parse_r10_save_slots_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/save_slots.r10` emitted by AutoRPG_DumpSaveSlots."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] != "SAVE_HEADER" or len(first) < 7:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    last_op_seq = _i(first[7], -1) if len(first) >= 8 else -1
+    last_op_ok = _i(first[8], -1) if len(first) >= 9 else -1
+
+    slots: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "SLOT" and len(parts) >= 6:
+            slot_num = _i(parts[1])
+            exists = _i(parts[2]) != 0
+            title_txt = _strip_r10_tags(parts[3])
+            slots.append(
+                {
+                    "slot": slot_num,
+                    "slot_index": slot_num,
+                    "exists": exists,
+                    "title": title_txt,
+                    "title_or_comment": title_txt,
+                    "turn": _i(parts[4]),
+                    "info": _strip_r10_tags(parts[5]),
+                }
+            )
+
+    return {
+        "seq": _i(first[1]),
+        "can_save": _i(first[2]) != 0,
+        "can_load": _i(first[3]) != 0,
+        "first_empty_slot": _i(first[4], -1),
+        "current_turn": _i(first[5]),
+        "current_phase": _strip_r10_tags(first[6]),
+        "last_op_seq": last_op_seq,
+        "last_op_ok": last_op_ok,
+        "slots": slots,
+        "occupied_slots": [s for s in slots if s["exists"]],
+        "empty_slots": [s["slot_index"] for s in slots if not s["exists"]],
+    }
+
+
+def parse_r10_dialog_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/dialog_state.r10` emitted by AdvSelection/QuestSelection/YesNo hooks."""
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+    if first[0] == "DIALOG_IDLE":
+        seq = int(first[1]) if len(first) > 1 and first[1].lstrip("-").isdigit() else 0
+        return {"seq": seq, "active": False, "awaiting_dialog": False}
+    if first[0] != "DIALOG_HEADER" or len(first) < 3:
+        return None
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    kind = first[2].strip()
+    if kind not in ("adv_selection", "quest_adv_selection", "yes_no"):
+        return None
+    caption = _strip_r10_tags(first[3]) if len(first) >= 4 else ""
+
+    options: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "OPT" and len(parts) >= 3:
+            options.append(
+                {
+                    "index": _i(parts[1]),
+                    "label": _strip_r10_tags(parts[2]),
+                }
+            )
+
+    return {
+        "seq": _i(first[1]),
+        "active": True,
+        "awaiting_dialog": True,
+        "kind": kind,
+        "caption": caption,
+        "options": options,
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -950,12 +1119,21 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_result_path = self.bridge_dir / "result.r10"
         self.r10_auto_result_flag = self.bridge_dir / "auto_result.flag"
         self.r10_auto_skip_flag = self.bridge_dir / "auto_skip_summary.flag"
+        self.r10_auto_skip_unread_flag = self.bridge_dir / "auto_skip_unread.flag"
         self.r10_map_state_path = self.bridge_dir / "map_state.r10"
         self.r10_map_command_path = self.bridge_dir / "map_command.r10"
         self.r10_party_state_path = self.bridge_dir / "party_state.r10"
         self.r10_party_command_path = self.bridge_dir / "party_command.r10"
         self.r10_binfo_state_path = self.bridge_dir / "binfo_state.r10"
         self.r10_binfo_command_path = self.bridge_dir / "binfo_command.r10"
+        self.r10_title_state_path = self.bridge_dir / "title_state.r10"
+        self.r10_title_command_path = self.bridge_dir / "title_cmd.r10"
+        self.r10_cp_state_path = self.bridge_dir / "cp_state.r10"
+        self.r10_cp_command_path = self.bridge_dir / "cp_cmd.r10"
+        self.r10_save_slots_path = self.bridge_dir / "save_slots.r10"
+        self.r10_save_command_path = self.bridge_dir / "save_cmd.r10"
+        self.r10_dialog_state_path = self.bridge_dir / "dialog_state.r10"
+        self.r10_dialog_command_path = self.bridge_dir / "dialog_cmd.r10"
         self._last_result_key: Optional[tuple[int, float]] = None
         self._stale_result_cutoff: float = 0.0
         self._active_mode: str = "json"
@@ -963,11 +1141,13 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self._battle_counter: int = 0
         self._was_in_battle: bool = False
         self._last_battle_turn: int = 0
+        self._last_save_cmd_seq: int = 0
         atexit.register(self._cleanup_flags)
 
     def _cleanup_flags(self) -> None:
         self.set_auto_advance_result(False)
         self.set_auto_skip_summary(False)
+        self.set_auto_skip_unread(False)
 
     def get_automation_toggles(self) -> List[AdapterToggleSpec]:
         from adapters.rance10.world_automation import RANCE10_TOGGLE_SPECS
@@ -1134,6 +1314,187 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
                     self.r10_auto_skip_flag.unlink()
         except OSError:
             pass
+
+    def set_auto_skip_unread(self, enabled: bool) -> bool:
+        """Toggle opt-in unread ADV skip (`auto_skip_unread.flag`), stopping at choices/menus."""
+        try:
+            if enabled:
+                self.bridge_dir.mkdir(parents=True, exist_ok=True)
+                if not self.r10_auto_skip_unread_flag.exists():
+                    self.r10_auto_skip_unread_flag.write_text("1\n", encoding="ascii")
+            else:
+                if self.r10_auto_skip_unread_flag.exists():
+                    self.r10_auto_skip_unread_flag.unlink()
+            return True
+        except OSError:
+            return False
+
+    def read_title_state(self) -> Optional[Dict[str, Any]]:
+        """Read active SceneTitle state if currently at the title screen."""
+        if not self._attached or not self.r10_title_state_path.exists():
+            return None
+        try:
+            raw = self.r10_title_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_title_state_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("active"):
+            return None
+        return parsed
+
+    def execute_title_action(self, seq: int, action: str) -> bool:
+        """Send a SceneTitle menu action (`new_game`/`chapter1`, `load_menu`, `chapter2`)."""
+        if not self._attached:
+            return False
+        action_map = {
+            "new_game": 1,
+            "chapter1": 1,
+            "load_menu": 2,
+            "chapter2": 3,
+        }
+        code = action_map.get(str(action).strip().lower())
+        if code is None:
+            return False
+        payload = f"{int(seq)}\n{code}\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_title_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_title_command_path)
+        return True
+
+    def read_cp_state(self) -> Optional[Dict[str, Any]]:
+        """Read active SceneClearPoint (CP bonus / difficulty) state if open."""
+        if not self._attached or not self.r10_cp_state_path.exists():
+            return None
+        try:
+            raw = self.r10_cp_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_cp_state_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("active"):
+            return None
+        return parsed
+
+    def execute_cp_ops(
+        self,
+        seq: int,
+        toggle_indices: List[int],
+        confirm: bool = True,
+    ) -> bool:
+        """Toggle SceneClearPoint bonus options and optionally confirm/start the run."""
+        if not self._attached:
+            return False
+        cleaned_indices: List[int] = []
+        for idx in toggle_indices:
+            if isinstance(idx, bool):
+                return False
+            try:
+                ival = int(idx)
+            except (TypeError, ValueError):
+                return False
+            if ival < 0:
+                return False
+            cleaned_indices.append(ival)
+        lines = [str(int(seq)), str(len(cleaned_indices))]
+        lines.extend(str(i) for i in cleaned_indices)
+        lines.append("1" if confirm else "0")
+        payload = "\n".join(lines) + "\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_cp_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_cp_command_path)
+        return True
+
+    def read_save_slots(self) -> Optional[Dict[str, Any]]:
+        """Read latest exported native save-slot summary (`save_slots.r10`)."""
+        if not self._attached or not self.r10_save_slots_path.exists():
+            return None
+        try:
+            raw = self.r10_save_slots_path.read_bytes()
+            if not raw.strip():
+                return None
+            return parse_r10_save_slots_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+
+    def execute_save_op(
+        self,
+        seq: int,
+        op: str,
+        slot: int,
+        *,
+        confirmed: bool = False,
+    ) -> bool:
+        """Send native save/load/refresh command (`save_cmd.r10`).
+
+        Safety gate: `save` and `load` strictly require `confirmed is True` and `slot >= 0`.
+        """
+        if not self._attached:
+            return False
+        op_map = {
+            "save": 1,
+            "load": 2,
+            "refresh": 3,
+        }
+        op_norm = str(op).strip().lower()
+        op_code = op_map.get(op_norm)
+        if op_code is None:
+            return False
+        if isinstance(slot, bool):
+            return False
+        try:
+            slot_int = int(slot)
+        except (TypeError, ValueError):
+            return False
+        if op_norm in ("save", "load"):
+            if confirmed is not True or slot_int < 0:
+                return False
+        cmd_seq = max(int(seq), self._last_save_cmd_seq + 1)
+        self._last_save_cmd_seq = cmd_seq
+        payload = f"{cmd_seq}\n{op_code}\n{slot_int}\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_save_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_save_command_path)
+        return True
+
+    def read_dialog_state(self) -> Optional[Dict[str, Any]]:
+        """Read active story choice or confirmation dialog (`dialog_state.r10`)."""
+        if not self._attached or not self.r10_dialog_state_path.exists():
+            return None
+        try:
+            raw = self.r10_dialog_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_dialog_state_snapshot(_decode_r10_bytes(raw))
+        except OSError:
+            return None
+        if not parsed or not parsed.get("active"):
+            return None
+        return parsed
+
+    def execute_dialog_choice(self, seq: int, option_index: int) -> bool:
+        """Send option index to active AdvSelection / SceneAdvQuestSelection / SceneYesNoDialog."""
+        if not self._attached:
+            return False
+        if isinstance(option_index, bool):
+            return False
+        try:
+            idx_int = int(option_index)
+        except (TypeError, ValueError):
+            return False
+        if idx_int < 0:
+            return False
+        payload = f"{int(seq)}\n{idx_int}\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_dialog_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_dialog_command_path)
+        return True
 
     def read_card_select(self) -> Optional[Dict[str, Any]]:
         """Read active post-battle treasure card-selection snapshot if present."""

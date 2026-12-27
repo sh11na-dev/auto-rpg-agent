@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import math
 import platform
+import re
 import sys
 import threading
 import time
@@ -282,6 +283,272 @@ class GameWindowWatchdog:
         return "absent"
 
 
+_CN_NUM_MAP = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+_MAX_SAVE_SLOT = 999
+
+_EXACT_SAVE_CANCEL_SET = frozenset(
+    {
+        "取消",
+        "算了",
+        "先不存",
+        "先不读",
+        "别存",
+        "别存了",
+        "不要存",
+        "不用存",
+        "不存了",
+        "不存",
+        "别读",
+        "别读了",
+        "不要读",
+        "不用读",
+        "不读了",
+        "不读",
+        "暂不",
+        "暂不存档",
+        "先不操作",
+        "取消读档",
+        "取消存档",
+        "不行",
+    }
+)
+_SAVE_QUESTION_TOKENS = ("吗", "呢", "?", "？", "是不是", "要不要", "好不好", "行不行", "哪个", "几号", "什么")
+_SAVE_NEGATION_TOKENS = ("不", "别", "莫", "没", "非", "拒绝", "算了", "取消")
+_SAVE_EXACT_GENERAL_CONFIRM = frozenset(
+    {
+        "好",
+        "好的",
+        "好啊",
+        "好呀",
+        "好哒",
+        "好吧",
+        "好嘞",
+        "行",
+        "行啊",
+        "行吧",
+        "可以",
+        "可以的",
+        "可以啊",
+        "可以吧",
+        "同意",
+        "确认",
+        "没问题",
+        "听你的",
+        "按你推荐",
+        "按你说的",
+        "就推荐",
+        "选推荐",
+        "都听你的",
+        "就这个",
+        "就它",
+        "就选这个",
+        "ok",
+        "yes",
+    }
+)
+_SAVE_OP_CONFIRM_WORDS = {
+    "save": frozenset({"存吧", "保存吧", "就存这", "存这里", "存这个", "存下来", "确认存档", "就存这里"}),
+    "load": frozenset({"读吧", "就读这", "读这个", "确认读档", "就读这个"}),
+    "new_game": frozenset({"开新档", "开局吧", "开吧", "确认开局", "确认开新档"}),
+}
+_SAVE_CHANGE_SLOT_PHRASES = ("换一个", "换个槽", "换槽", "换个位置", "另一个槽")
+_SAVE_STRIP_PUNCT_RE = re.compile(r"[\s。，、！？!?,.;:：；…·~～\-—]+")
+
+
+def _parse_cn_or_digit_slot(raw: str) -> Optional[int]:
+    token = (raw or "").strip()
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    if token in _CN_NUM_MAP:
+        return _CN_NUM_MAP[token]
+    if token.startswith("十") and len(token) == 2 and token[1] in _CN_NUM_MAP:
+        return 10 + _CN_NUM_MAP[token[1]]
+    if len(token) == 2 and token[1] == "十" and token[0] in _CN_NUM_MAP:
+        return _CN_NUM_MAP[token[0]] * 10
+    if len(token) == 3 and token[1] == "十" and token[0] in _CN_NUM_MAP and token[2] in _CN_NUM_MAP:
+        return _CN_NUM_MAP[token[0]] * 10 + _CN_NUM_MAP[token[2]]
+    if "百" in token:
+        parts = token.split("百", 1)
+        if parts[0] in _CN_NUM_MAP:
+            hundreds = _CN_NUM_MAP[parts[0]] * 100
+            rem = parts[1].lstrip("零〇")
+            if not rem:
+                return hundreds
+            sub = _parse_cn_or_digit_slot(rem)
+            if sub is not None and 0 <= sub < 100:
+                return hundreds + sub
+    return None
+
+
+def match_spoken_save_confirm(
+    text: str,
+    options: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Match strict spoken confirmation, explicit slot override, or cancellation for `save_confirm`.
+
+    Safety invariants:
+    - Questions (`吗/呢/?/？`...) and negations (`不要/别/不是/先别`...) NEVER return save/load/new_game.
+    - Pure cancellation phrases return the cancel option; negated slot/action utterances return None.
+    - Never falls through to `match_spoken_fork_choice` (blocks "走吧"/"左边"/"第一" false confirmations).
+    - Explicit slot expressions (`槽`/`号槽`/`存X`/`读X`) enforce `0 <= slot < 999`.
+    - Non-slot numeric picks (`选2号`/`选2`/`第二个`) strictly index 1-based into `options`.
+    """
+    if not text or not options:
+        return None
+    clean = text.strip()
+    low = clean.lower()
+    compact = _SAVE_STRIP_PUNCT_RE.sub("", low)
+    if not compact:
+        return None
+
+    cancel_opt = next((o for o in options if str(o.get("op") or "").strip().lower() == "cancel"), None)
+    rec_opt = next((o for o in options if o.get("recommended") is True), None)
+    primary_opt = rec_opt or next(
+        (o for o in options if str(o.get("op") or "").strip().lower() != "cancel"),
+        options[0],
+    )
+    primary_op = str(primary_opt.get("op") or "save").strip().lower()
+
+    # 1. Hard gate: block ALL interrogative utterances before any matching
+    if any(q in low for q in _SAVE_QUESTION_TOKENS):
+        return None
+
+    # 2. Pure cancellation phrases -> cancel option
+    has_digit_or_cn_num = bool(re.search(r"\d|[零〇一二两三四五六七八九十百]", compact))
+    if compact in _EXACT_SAVE_CANCEL_SET or (
+        not has_digit_or_cn_num and any(compact.startswith(p) for p in ("取消", "算了", "暂不"))
+    ):
+        if cancel_opt is not None:
+            return dict(cancel_opt)
+        return {"kind": "save_confirm", "op": "cancel", "slot": None, "label": "取消"}
+
+    # 3. Hard gate: block ALL negated utterances (except the affirmative idiom "没问题")
+    neg_check = compact.replace("没问题", "")
+    if any(neg in neg_check for neg in _SAVE_NEGATION_TOKENS):
+        return None
+
+    # 4. Explicit slot expression (requires "槽" / "号槽" / "存X" / "读X") -> slot number in [0, 999)
+    slot_verb_match = re.search(
+        r"(?:改存|存到|存在|存|改读|读到|读取|读)\s*第?\s*(-?\d+|[零〇一二两三四五六七八九十百]{1,5})\s*(?:号槽|号位|号存档|个槽|号|槽)?",
+        clean,
+    )
+    slot_noun_match = re.search(
+        r"(?:换到|换|选)?\s*第?\s*(-?\d+|[零〇一二两三四五六七八九十百]{1,5})\s*(?:号槽|号位|号存档|个槽|槽)",
+        clean,
+    )
+    explicit_match = slot_verb_match or slot_noun_match
+    if explicit_match:
+        raw_num = explicit_match.group(1)
+        if raw_num.startswith("-"):
+            return None
+        parsed_slot = _parse_cn_or_digit_slot(raw_num)
+        if parsed_slot is None or not (0 <= parsed_slot < _MAX_SAVE_SLOT):
+            return None
+        if any(k in clean for k in ("读", "加载")):
+            override_op = "load"
+        elif any(k in clean for k in ("存", "保存")):
+            override_op = "save"
+        elif primary_op in ("save", "load"):
+            override_op = primary_op
+        else:
+            override_op = "save"
+        by_slot = next(
+            (
+                o
+                for o in options
+                if o.get("slot") is not None
+                and int(o["slot"]) == parsed_slot
+                and str(o.get("op") or "").strip().lower() == override_op
+            ),
+            None,
+        )
+        if by_slot is not None:
+            return dict(by_slot)
+        return {
+            "kind": "save_confirm",
+            "op": override_op,
+            "slot": parsed_slot,
+            "label": f"{parsed_slot}号槽",
+            "explicit_override": True,
+        }
+
+    # 5. Non-slot option index pick ("选2号", "选2", "第二个") -> strictly 1-based index into options
+    opt_idx_match = re.fullmatch(
+        r"(?:选|就选|点|要)?第?(\d+|[一二两三四五六七八九十])(?:号|个|项)?",
+        compact,
+    )
+    if opt_idx_match and any(k in compact for k in ("选", "号", "第", "个", "项")):
+        # Exclude bare "第一" without explicit "选/个/号" or keep only unambiguous choice commands
+        if compact != "第一":
+            picked_pos = _parse_cn_or_digit_slot(opt_idx_match.group(1))
+            if picked_pos is not None and 1 <= picked_pos <= len(options):
+                return dict(options[picked_pos - 1])
+            return None
+
+    # 6. Alternative slot ("换一个" / "换个槽")
+    if any(p in compact for p in _SAVE_CHANGE_SLOT_PHRASES):
+        alt_opt = next(
+            (
+                o
+                for o in options
+                if o is not primary_opt and str(o.get("op") or "").strip().lower() != "cancel"
+            ),
+            None,
+        )
+        if alt_opt is not None:
+            return dict(alt_opt)
+
+    # 7. Explicit new-game / load intent on title screen
+    if any(k in compact for k in ("新档", "重开", "从头")):
+        ng_opt = next((o for o in options if str(o.get("op") or "").strip().lower() == "new_game"), None)
+        if ng_opt is not None:
+            return dict(ng_opt)
+    if any(k in compact for k in ("续档", "继续玩", "读旧档", "续玩")):
+        ld_opt = next((o for o in options if str(o.get("op") or "").strip().lower() == "load"), None)
+        if ld_opt is not None:
+            return dict(ld_opt)
+
+    # 8. Strict save/load/new_game-specific confirmation phrases
+    op_words = _SAVE_OP_CONFIRM_WORDS.get(primary_op, frozenset())
+    if compact in op_words:
+        return dict(primary_opt)
+    for op_name, words in _SAVE_OP_CONFIRM_WORDS.items():
+        if compact in words:
+            matched_op_opt = next(
+                (o for o in options if str(o.get("op") or "").strip().lower() == op_name),
+                None,
+            )
+            if matched_op_opt is not None:
+                return dict(matched_op_opt)
+
+    # 9. Strict whole-utterance general confirmation (ONLY when an option is explicitly recommended)
+    if rec_opt is not None:
+        if compact in _SAVE_EXACT_GENERAL_CONFIRM:
+            return dict(rec_opt)
+        trimmed = compact.rstrip("吧啊呀哒的咯啦嘛喔哦")
+        if trimmed in _SAVE_EXACT_GENERAL_CONFIRM:
+            return dict(rec_opt)
+
+    return None
+
+
 def handle_stt_transcript(
     text: str,
     *,
@@ -289,12 +556,34 @@ def handle_stt_transcript(
     has_active_fork: bool,
     fork_options: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Filter noise/punctuation transcripts and route valid speech to fork/card choice or directive."""
+    """Filter noise/punctuation transcripts and route valid speech to fork/card/save choice or directive."""
     clean = (text or "").strip()
     if not is_meaningful_transcript(clean):
         return {"accepted": False, "reason": "noise_or_punctuation"}
 
     if has_active_fork and fork_options:
+        is_save_confirm = any(
+            str(o.get("kind") or "").strip().lower() == "save_confirm"
+            for o in fork_options
+            if isinstance(o, dict)
+        )
+        if is_save_confirm:
+            matched = match_spoken_save_confirm(clean, fork_options)
+            if matched is not None:
+                lbl = str(matched.get("label") or clean)
+                slot_val = matched.get("slot")
+                op_val = str(matched.get("op") or "").strip() or None
+                bridge.send_user_message(
+                    f"语音确认：{lbl}（原话：{clean}）",
+                    kind="save_confirm",
+                    slot=int(slot_val) if slot_val is not None else None,
+                    op=op_val,
+                )
+                return {"accepted": True, "kind": "save_confirm", "matched": matched}
+            # Never fall through to match_spoken_fork_choice when save_confirm is active
+            bridge.send_user_message(clean, kind="directive")
+            return {"accepted": True, "kind": "directive", "text": clean}
+
         matched = match_spoken_fork_choice(clean, fork_options)
         if matched is not None:
             lbl = str(matched.get("label") or clean)
@@ -323,7 +612,7 @@ def handle_stt_transcript(
 
 def choose_pet_mood(phase: str, latest_msg: Optional[Dict[str, Any]] = None) -> str:
     """Map current game phase & latest HUD message to one of (`idle`, `thinking`, `happy`, `alert`)."""
-    if phase == "quest_map_fork":
+    if phase in ("quest_map_fork", "title"):
         return "alert"
     if latest_msg:
         kind = str(latest_msg.get("kind") or "")
@@ -334,7 +623,7 @@ def choose_pet_mood(phase: str, latest_msg: Optional[Dict[str, Any]] = None) -> 
             return "happy"
         if kind == "commentary":
             return "thinking"
-    if phase in ("battle", "battle_info", "card_select"):
+    if phase in ("battle", "battle_info", "card_select", "cp_select", "dialog_choice"):
         return "thinking"
     if phase == "battle_result":
         return "happy"
@@ -1050,6 +1339,16 @@ def run_pet_overlay(
             self._avatar.set_mood("happy", hop=True)
             self._on_poll()
 
+        def _on_click_save_confirm(self, label: str, slot: Optional[int], op: str) -> None:
+            bridge.send_user_message(
+                f"确认：{label}",
+                kind="save_confirm",
+                slot=slot,
+                op=op or None,
+            )
+            self._avatar.set_mood("happy", hop=True)
+            self._on_poll()
+
         def _try_apply_borderless(self, *, silent: bool = False) -> None:
             res = self._window_ctl.enable()
             if res.get("ok"):
@@ -1328,7 +1627,8 @@ def run_pet_overlay(
 
         def _render_fork_buttons(self, options: List[Dict[str, Any]]) -> None:
             key = "|".join(
-                f"{o.get('kind', '')}:{o.get('branch_type')}:{o.get('pick_index', o.get('index', ''))}:"
+                f"{o.get('kind', '')}:{o.get('op', '')}:{o.get('slot', '')}:"
+                f"{o.get('branch_type')}:{o.get('pick_index', o.get('index', ''))}:"
                 f"{o.get('label')}:{bool(o.get('recommended'))}:{o.get('reason', '')}"
                 for o in options
             )
@@ -1354,11 +1654,17 @@ def run_pet_overlay(
                 opt_kind = str(opt.get("kind") or "").strip().lower()
                 bt = int(opt.get("branch_type", idx))
                 pick_idx = int(opt.get("pick_index", opt.get("index", idx)))
+                slot_val = int(opt["slot"]) if opt.get("slot") is not None else None
+                op_val = str(opt.get("op") or "").strip()
 
                 btn = QPushButton(format_choice_button_label(idx, opt), self._fork_container)
                 btn.setProperty("class", "ForkBtnRec" if is_rec else "ForkBtn")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                if opt_kind == "card_select":
+                if opt_kind == "save_confirm":
+                    btn.clicked.connect(
+                        lambda _=False, l=lbl, s=slot_val, op=op_val: self._on_click_save_confirm(l, s, op)
+                    )
+                elif opt_kind == "card_select":
                     btn.clicked.connect(
                         lambda _=False, l=lbl, p=pick_idx, b=bt: self._on_click_card(l, p, b)
                     )

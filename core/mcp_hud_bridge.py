@@ -74,6 +74,10 @@ def _normalize_fork_options(fork_options: List[Dict[str, Any]]) -> List[Dict[str
             item["reason"] = str(opt["reason"]).strip()
         if opt.get("pick_index") is not None:
             item["pick_index"] = int(opt["pick_index"])
+        if opt.get("slot") is not None:
+            item["slot"] = int(opt["slot"])
+        if opt.get("op") is not None and str(opt.get("op")).strip():
+            item["op"] = str(opt["op"]).strip()
         cleaned.append(item)
     return cleaned
 
@@ -171,6 +175,15 @@ class MCPHudBridge:
                 "state.tmp",
                 "result.r10",
                 "result.tmp",
+                "title_state.r10",
+                "title_state.tmp",
+                "cp_state.r10",
+                "cp_state.tmp",
+                "dialog_state.r10",
+                "dialog_state.tmp",
+                "save_slots.r10",
+                "save_slots.tmp",
+                "auto_skip_unread.flag",
             ):
                 p = self.bridge_dir / fname
                 try:
@@ -394,8 +407,10 @@ class MCPHudBridge:
         kind: str = "directive",
         branch_type: Optional[int] = None,
         pick_index: Optional[int] = None,
+        slot: Optional[int] = None,
+        op: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Queue a user directive or fork/card selection sent from the Overlay HUD to the MCP Agent."""
+        """Queue a user directive or fork/card/save selection sent from the Overlay HUD to the MCP Agent."""
         clean = (text or "").strip()
         if not clean:
             return {"ok": False, "error": "Empty message."}
@@ -412,6 +427,10 @@ class MCPHudBridge:
             msg["branch_type"] = int(branch_type)
         if pick_index is not None:
             msg["pick_index"] = int(pick_index)
+        if slot is not None:
+            msg["slot"] = int(slot)
+        if op is not None and str(op).strip():
+            msg["op"] = str(op).strip()
         msgs = list(inbox.get("messages") or [])
         msgs.append(msg)
         inbox["messages"] = msgs[-self.MAX_INBOX_HISTORY :]
@@ -419,16 +438,17 @@ class MCPHudBridge:
         inbox["updated_at"] = time.time()
         _atomic_write_json(self.inbox_path, inbox)
 
-        # Also echo into HUD feed & clear active fork/card buttons on choice
+        # Also echo into HUD feed & clear active fork/card/save buttons on choice
         title_map = {
             "fork_choice": "你 · 选路",
             "card_choice": "你 · 选卡",
+            "save_confirm": "你 · 存取档确认",
         }
         self.post_message(
             clean,
             kind="user",
             title=title_map.get(kind, "你 · 指令"),
-            clear_fork=(kind in ("fork_choice", "card_choice")),
+            clear_fork=(kind in ("fork_choice", "card_choice", "save_confirm")),
         )
         return {"ok": True, "message": msg}
 

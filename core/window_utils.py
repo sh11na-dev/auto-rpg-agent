@@ -73,6 +73,10 @@ def _get_win32_user32():
     user32.SetWindowPos.restype = wintypes.BOOL
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
     return user32
 
 
@@ -165,7 +169,8 @@ class BorderlessWindowController:
             return None, ""
 
         user32 = _get_win32_user32()
-        found: list[Tuple[int, str]] = []
+        found: list[Tuple[int, int, str]] = []
+        GW_OWNER = 4
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_cb(hwnd: int, _lparam: int) -> bool:
@@ -185,14 +190,33 @@ class BorderlessWindowController:
                 proc_name = _get_process_basename(user32, hwnd)
                 if proc_name in _IGNORED_PROCESSES:
                     return True
-                found.append((int(hwnd), title))
-                return False
+                # Never hijack modal exit/confirm/error dialogs (#32770) or owned child popups
+                cls_buf = ctypes.create_unicode_buffer(128)
+                if user32.GetClassNameW(wintypes.HWND(hwnd), cls_buf, 128) > 0:
+                    if cls_buf.value == "#32770":
+                        return True
+                if user32.GetWindow(wintypes.HWND(hwnd), GW_OWNER):
+                    return True
+                area = 0
+                if not user32.IsIconic(wintypes.HWND(hwnd)):
+                    rect = wintypes.RECT()
+                    if user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+                        w = max(0, rect.right - rect.left)
+                        h = max(0, rect.bottom - rect.top)
+                        # Ignore tiny helper/dialog popups that aren't the main game canvas
+                        if w < 480 or h < 320:
+                            return True
+                        area = w * h
+                found.append((area, int(hwnd), title))
             return True
 
         user32.EnumWindows(_enum_cb, 0)
         if not found:
             return None, ""
-        return found[0]
+        # Prefer the largest matching top-level main game window
+        found.sort(key=lambda item: item[0], reverse=True)
+        _, best_hwnd, best_title = found[0]
+        return best_hwnd, best_title
 
     @staticmethod
     def _enter_per_monitor_dpi_context() -> Optional[int]:

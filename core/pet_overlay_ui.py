@@ -53,10 +53,12 @@ class AudioPlaybackQueue:
         *,
         play_fn: Callable[[Path], None],
         stop_fn: Callable[[], None],
+        on_msg_started: Optional[Callable[[int], None]] = None,
     ) -> None:
         self._bridge = bridge
         self._play_fn = play_fn
         self._stop_fn = stop_fn
+        self._on_msg_started = on_msg_started
         self._queue: Deque[Tuple[Path, str, int, bool]] = deque()
         self._current: Optional[Tuple[Path, str, int, bool]] = None
         self._playing: bool = False
@@ -129,8 +131,11 @@ class AudioPlaybackQueue:
                 current_msg_id=msg_id,
                 last_started_msg_id=msg_id if is_first_for_msg else None,
             )
-        else:
-            self._bridge.report_tts_state(speaking=True)
+            self._play_fn(path)
+            if is_first_for_msg and callable(self._on_msg_started):
+                self._on_msg_started(msg_id)
+            return True
+        self._bridge.report_tts_state(speaking=True)
         self._play_fn(path)
         return True
 
@@ -568,10 +573,12 @@ def run_pet_overlay(
             if hasattr(self._media_player, "errorOccurred"):
                 self._media_player.errorOccurred.connect(self._on_media_error)
 
+            self._pending_reveals: Dict[int, Dict[str, Any]] = {}
             self._audio_queue = AudioPlaybackQueue(
                 bridge,
                 play_fn=self._play_audio_file,
                 stop_fn=self._stop_media_player_only,
+                on_msg_started=self._release_pending_reveal,
             )
             bridge.report_tts_state(
                 speaking=False,
@@ -1168,9 +1175,45 @@ def run_pet_overlay(
             if self._audio_queue.is_playing and tok is not None:
                 QTimer.singleShot(0, lambda t=tok: self._audio_queue.on_media_finished(token=t))
 
+        def _reveal_message(
+            self,
+            m: Dict[str, Any],
+            *,
+            phase: str = "idle",
+            fork_opts: Optional[List[Dict[str, Any]]] = None,
+        ) -> None:
+            self._history.append(m)
+            self._history = self._history[-30:]
+            if fork_opts is not None:
+                self._render_fork_buttons(fork_opts)
+            if self._show_history:
+                self._render_history_text()
+            else:
+                self._render_latest_text()
+            mood = choose_pet_mood(phase, m)
+            self._avatar.set_mood(mood, hop=True)
+            self._show_bubble(auto_hide=(not self._has_active_fork))
+
+        def _release_pending_reveal(self, msg_id: int) -> None:
+            item = self._pending_reveals.pop(int(msg_id), None)
+            if item is None:
+                return
+            self._reveal_message(
+                item["msg"],
+                phase=str(item.get("phase") or "idle"),
+                fork_opts=item.get("fork_opts"),
+            )
+
+        def _flush_all_pending_reveals(self) -> None:
+            if not self._pending_reveals:
+                return
+            for mid in sorted(list(self._pending_reveals.keys())):
+                self._release_pending_reveal(mid)
+
         def _stop_tts_playback(self) -> None:
             self._tts.interrupt()
             self._audio_queue.interrupt(up_to_msg_id=self._last_msg_id)
+            self._flush_all_pending_reveals()
 
         def _on_toggle_voice(self) -> None:
             self._voice_enabled = not self._voice_enabled
@@ -1187,11 +1230,13 @@ def run_pet_overlay(
             if not self._voice_enabled or self._ptt_active:
                 if is_last_chunk and msg_id > 0:
                     self._audio_queue.mark_skipped(msg_id)
+                    self._release_pending_reveal(msg_id)
                 return
             self._audio_queue.enqueue(Path(file_path), backend, msg_id, is_last_chunk)
 
         def _on_tts_skipped(self, msg_id: int, _reason: str) -> None:
             self._audio_queue.mark_skipped(msg_id)
+            self._release_pending_reveal(msg_id)
 
         def _on_voice_status(self, msg: str) -> None:
             self._status_label.setText(msg)
@@ -1367,37 +1412,61 @@ def run_pet_overlay(
                 self._status_label.setText(status_line)
 
             fork_opts = list(st.get("fork_options") or [])
-            self._render_fork_buttons(fork_opts)
-
             msgs = list(st.get("messages") or [])
             new_msgs = [m for m in msgs if int(m.get("id", 0)) > self._last_msg_id]
+            deferred_fork_render = False
             if new_msgs:
-                for m in new_msgs:
-                    self._history.append(m)
+                for idx_m, m in enumerate(new_msgs):
                     mid = int(m.get("id", 0))
                     self._last_msg_id = max(self._last_msg_id, mid)
                     mkind = str(m.get("kind") or "")
                     mtext = str(m.get("text") or "")
-                    # Queue fresh AI messages in order without interrupting active AI speech
+                    attach_fork = (
+                        fork_opts
+                        if (fork_opts and (mkind == "fork" or idx_m == len(new_msgs) - 1))
+                        else None
+                    )
+                    # Audio-locked reveal: hold AI bubble until speech starts so audio & text appear in lockstep
                     if mkind == "user":
                         self._audio_queue.mark_skipped(mid)
+                        self._reveal_message(m, phase=phase)
                     elif self._voice_enabled and not self._ptt_active:
-                        if not self._tts.speak(mtext, msg_id=mid, kind=mkind):
+                        if self._tts.speak(mtext, msg_id=mid, kind=mkind):
+                            self._pending_reveals[mid] = {
+                                "msg": m,
+                                "phase": phase,
+                                "fork_opts": attach_fork,
+                                "queued_at": time.monotonic(),
+                            }
+                            if attach_fork is not None:
+                                deferred_fork_render = True
+                            if not self._audio_queue.is_playing:
+                                self._avatar.set_mood("thinking", hop=False)
+                        else:
                             self._audio_queue.mark_skipped(mid)
+                            self._reveal_message(m, phase=phase, fork_opts=attach_fork)
                     else:
                         self._audio_queue.mark_skipped(mid)
-
-                self._history = self._history[-30:]
-                if self._show_history:
-                    self._render_history_text()
-                else:
-                    self._render_latest_text()
-                latest = new_msgs[-1]
-                mood = choose_pet_mood(phase, latest)
-                self._avatar.set_mood(mood, hop=True)
-                self._show_bubble(auto_hide=(not self._has_active_fork))
-            elif not self._has_active_fork:
+                        self._reveal_message(m, phase=phase, fork_opts=attach_fork)
+            elif not self._has_active_fork and not self._pending_reveals:
                 self._avatar.set_mood(choose_pet_mood(phase, None), hop=False)
+
+            # Sync fork buttons immediately when cleared or when no pending speech holds them
+            if not fork_opts:
+                for item in self._pending_reveals.values():
+                    item["fork_opts"] = None
+                self._render_fork_buttons([])
+            elif not deferred_fork_render and not any(
+                item.get("fork_opts") for item in self._pending_reveals.values()
+            ):
+                self._render_fork_buttons(fork_opts)
+
+            # 3.5s safety fallback: reveal text if TTS stalls while nothing earlier is playing
+            if self._pending_reveals and not self._audio_queue.is_playing:
+                now_mono = time.monotonic()
+                oldest_mid = min(self._pending_reveals.keys())
+                if now_mono - float(self._pending_reveals[oldest_mid].get("queued_at", now_mono)) >= 3.5:
+                    self._release_pending_reveal(oldest_mid)
 
             self._poll_tick += 1
             if self._auto_borderless and (self._poll_tick % 4 == 0):

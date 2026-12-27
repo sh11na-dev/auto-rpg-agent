@@ -391,13 +391,9 @@
             if (enemyTpb) {
                 enemyExtra.tpb_pct = enemyTpb.tpb_pct;
                 enemyExtra.tpb_state = enemyTpb.tpb_state;
-                if (enemyTpb.tpb_state === "casting") {
-                    enemyIntent = "正在咏唱/蓄力准备出手";
-                } else if (enemyTpb.tpb_pct >= 80) {
-                    enemyIntent = "TPB " + enemyTpb.tpb_pct + "% (即将行动)";
-                } else {
-                    enemyIntent = "TPB " + enemyTpb.tpb_pct + "%";
-                }
+                enemyIntent = enemyTpb.tpb_state
+                    ? ("TPB " + enemyTpb.tpb_pct + "% (" + enemyTpb.tpb_state + ")")
+                    : ("TPB " + enemyTpb.tpb_pct + "%");
             }
             enemies.push({
                 id: "enemy_" + j,

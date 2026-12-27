@@ -29,6 +29,7 @@ _STABLE_NON_BATTLE_PHASES = frozenset(
         "card_select",
         "quest_map",
         "quest_map_fork",
+        "map_explore",
         "battle_info",
         "battle_result",
         "dialog_choice",
@@ -40,6 +41,23 @@ _STABLE_NON_BATTLE_PHASES = frozenset(
 )
 _VALID_TITLE_ACTIONS = frozenset({"new_game", "chapter1", "load_menu", "chapter2"})
 _VALID_FOOD_OPS = frozenset({"pick_card", "finish"})
+_VALID_EXPLORE_ACTIONS = frozenset({"interact_event", "move_to", "recover_heal"})
+_VALID_STORY_ADVANCE = frozenset({"manual", "skip_read_only", "auto_all"})
+_VALID_STORY_CHOICES = frozenset({"manual", "confirm", "auto"})
+
+
+def _is_op_failed(val: Any) -> bool:
+    """Treat both boolean False and integer 0 as explicit engine rejection/failure."""
+    return val is False or (isinstance(val, int) and val == 0)
+
+
+def _active_actor_key(state: BattleState) -> Optional[str]:
+    """Identify the currently acting ally (`is_active: true`) in actor-by-actor RPGs."""
+    for ally in state.allies:
+        extra = ally.extra if isinstance(ally.extra, dict) else {}
+        if bool(getattr(ally, "is_active", False)) or bool(extra.get("is_active", False)):
+            return str(ally.id or ally.name)
+    return None
 
 
 def _annotate_card_select(cs: Dict[str, Any]) -> Dict[str, Any]:
@@ -83,6 +101,7 @@ class BattleSessionService:
         self._stall_count: int = 0
         self._steps_executed: int = 0
         self._plans_executed: int = 0
+        self._rules_sent_battle_id: Optional[str] = None
 
     @property
     def is_attached(self) -> bool:
@@ -199,6 +218,7 @@ class BattleSessionService:
         bdir = getattr(adapter, "bridge_dir", None)
         if bdir is not None:
             self._hud_bridge = MCPHudBridge(bdir)
+            self._hud_bridge.clear_stale_pause_if_offline()
             self._hud_bridge.update_status(
                 adapter=adapter.name,
                 phase="attached",
@@ -235,8 +255,9 @@ class BattleSessionService:
             return
         phase = str(world.get("phase") or "idle")
         existing_opts = list(self._hud_bridge.read_state().get("fork_options") or [])
-        has_save_confirm = any(
-            isinstance(o, dict) and str(o.get("kind") or "").strip().lower() == "save_confirm"
+        has_pending_confirm = any(
+            isinstance(o, dict)
+            and str(o.get("kind") or "").strip().lower() in ("save_confirm", "dialog_confirm")
             for o in existing_opts
         )
         if phase == "battle" and isinstance(world.get("state"), dict):
@@ -248,21 +269,21 @@ class BattleSessionService:
             hp_s = f"HP {allies[0].get('hp')}/{allies[0].get('max_hp')}" if allies else ""
             en_s = f"{enemies[0].get('name')}({enemies[0].get('hp')})" if enemies else ""
             line = " · ".join(p for p in [f"T{st.get('turn', 1)}", ap_s, hp_s, en_s] if p)
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "battle_info" and isinstance(world.get("battle_info"), dict):
             bi = world["battle_info"]
             line = f"战前准备 · {bi.get('enemy_name', '')} ({bi.get('hp', 0)} HP)"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "dialog_choice" and isinstance(world.get("dialog"), dict):
             ds = world["dialog"]
             dkind = str(ds.get("kind") or "对话")
             dcount = len(ds.get("options") or [])
             line = f"剧情选项 · {dkind} ({dcount} 项)"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "cp_select" and isinstance(world.get("cp_state"), dict):
             cp = world["cp_state"]
             line = f"周目CP选择 · 可用 {cp.get('avail_points', 0)} CP"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "title":
             self._hud_bridge.update_status(
                 phase=phase,
@@ -272,7 +293,7 @@ class BattleSessionService:
         elif phase == "food_ticket" and isinstance(world.get("food"), dict):
             fd = world["food"]
             line = f"食券养成 · T{fd.get('turn', '?')} · 食券 {fd.get('food_ticket', 0)}"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "strategy_select" and isinstance(world.get("strategy"), dict):
             strat = world["strategy"]
             mode_cn = {
@@ -283,13 +304,21 @@ class BattleSessionService:
             }.get(str(strat.get("mode") or ""), "大战略")
             dead_pct = float(strat.get("human_dead_pct", 0.0) or 0.0)
             line = f"T{strat.get('turn', '?')} {mode_cn} · 死亡{dead_pct:.1f}% · 食券{strat.get('food_ticket', 0)}"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
+        elif phase == "map_explore" and isinstance(world.get("map_explore"), dict):
+            me = world["map_explore"]
+            mname = str(me.get("map_name") or f"地图#{me.get('map_id', '?')}")
+            line = (
+                f"地图探索 · {mname} ({me.get('player_x', 0)},{me.get('player_y', 0)}) "
+                f"· 金币{me.get('gold', 0)}"
+            )
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "quest_map_fork" and isinstance(world.get("map"), dict):
             ms = world["map"]
             sels = list(ms.get("selectable") or [])
             line = f"岔路等待选路 · {ms.get('quest_name', '')} ({len(sels)} 条路)"
-            # Preserve agent-authored recommendation metadata or pending save confirm
-            if has_save_confirm:
+            # Preserve agent-authored recommendation metadata or pending confirmation buttons
+            if has_pending_confirm:
                 self._hud_bridge.update_status(phase=phase, status_line=line)
             else:
                 existing_bts = {int(o.get("branch_type", -1)) for o in existing_opts if isinstance(o, dict)}
@@ -306,7 +335,7 @@ class BattleSessionService:
         elif phase == "quest_map" and isinstance(world.get("map"), dict):
             ms = world["map"]
             line = f"推图中 · {ms.get('quest_name', '')} · HP {ms.get('party_hp', '?')}/{ms.get('party_max_hp', '?')}"
-            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_pending_confirm)
         elif phase == "card_select":
             has_card_opts = any(
                 isinstance(o, dict) and str(o.get("kind") or "") == "card_select"
@@ -315,7 +344,13 @@ class BattleSessionService:
             self._hud_bridge.update_status(
                 phase=phase,
                 status_line="宝箱选卡中...",
-                clear_fork=not (has_card_opts or has_save_confirm),
+                clear_fork=not (has_card_opts or has_pending_confirm),
+            )
+        elif phase == "game_error":
+            self._hud_bridge.update_status(
+                phase=phase,
+                status_line="游戏出现错误弹窗 · 已暂停等待处理",
+                clear_fork=False,
             )
 
     def post_hud_message(
@@ -374,6 +409,36 @@ class BattleSessionService:
         self._stall_count = 0
         self._steps_executed = 0
         self._plans_executed = 0
+        self._rules_sent_battle_id = None
+
+    def _check_adapter_process_health(self, *, force: bool = False) -> Optional[Dict[str, Any]]:
+        """Query optional live-process health check exposed by the attached adapter."""
+        if self._adapter is None:
+            return None
+        fn = getattr(self._adapter, "check_live_process_health", None)
+        if not callable(fn):
+            return None
+        try:
+            res = fn(force=force)
+        except TypeError:
+            res = fn()
+        return res if isinstance(res, dict) else None
+
+    def _classify_non_battle_stop_reason(self) -> str:
+        """Distinguish process crash / error dialog / unconsumed command / animation timeout from battle end."""
+        health = self._check_adapter_process_health(force=True)
+        if isinstance(health, dict):
+            if health.get("error_dialog"):
+                return f"Game error dialog detected during turn plan: {health['error_dialog']}"
+            if health.get("running") is False:
+                return "Game process exited during turn plan."
+        pending_fn = getattr(self._adapter, "has_pending_command", None)
+        if callable(pending_fn) and pending_fn():
+            return "Timed out waiting for game to consume previous battle command (command.r10 still pending)."
+        anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
+        if callable(anim_fn) and anim_fn():
+            return "Timed out waiting for battle animation to settle."
+        return "Battle ended during turn plan."
 
     def _merge_and_enrich(self, raw_state: BattleState) -> BattleState:
         same_battle = self._prev_raw_state is not None and self._prev_raw_state.battle_id == raw_state.battle_id
@@ -398,6 +463,8 @@ class BattleSessionService:
         merged = raw_state.model_copy(update={"recent_events": list(self._event_history)})
         if self._knowledge_provider is not None:
             merged = self._knowledge_provider.enrich_state(merged)
+        # Always record the merged snapshot so repeated observations or validation failures never duplicate events.
+        self._prev_raw_state = raw_state
         return merged
 
     def _adapter_outcome_info(self) -> Dict[str, Any]:
@@ -447,6 +514,18 @@ class BattleSessionService:
                 "error": "No game attached. Call attach_game(adapter=...) first.",
             }
 
+        health = self._check_adapter_process_health(force=True)
+        if isinstance(health, dict) and (health.get("error_dialog") or health.get("running") is False):
+            world = self.observe_world(compact=compact)
+            self._rules_sent_battle_id = None
+            return {
+                "ok": True,
+                "in_battle": False,
+                "status": self._adapter_outcome_info(),
+                "world": world,
+                "summary": self.get_session_summary()["summary_text"],
+            }
+
         if not self._adapter.is_in_battle() and advance_to_battle:
             adv_fn = getattr(self._adapter, "advance_to_next_battle", None)
             if callable(adv_fn):
@@ -454,6 +533,8 @@ class BattleSessionService:
 
         if not self._adapter.is_in_battle():
             world = self.observe_world(compact=compact)
+            if world.get("phase") not in ("battle", "animating"):
+                self._rules_sent_battle_id = None
             return {
                 "ok": True,
                 "in_battle": False,
@@ -465,14 +546,18 @@ class BattleSessionService:
         raw_state = self._adapter.read_state()
         enriched = self._merge_and_enrich(raw_state)
 
+        include_rules = (not compact) or (self._rules_sent_battle_id != raw_state.battle_id)
+        self._rules_sent_battle_id = raw_state.battle_id
+
         payload: Dict[str, Any] = {
             "ok": True,
             "in_battle": True,
             "adapter": self._adapter.name,
             "supports_turn_plan": self._adapter.supports_turn_plan(),
-            "game_rules": self._adapter.get_game_rules(),
             "state": enriched.to_prompt_dict(compact=compact),
         }
+        if include_rules:
+            payload["game_rules"] = self._adapter.get_game_rules()
         if enriched.screenshot_b64:
             payload["has_screenshot"] = True
         return self._attach_hud_inbox(payload)
@@ -482,6 +567,23 @@ class BattleSessionService:
         cmd: ActionCommand,
     ) -> Dict[str, Any]:
         assert self._adapter is not None
+
+        health = self._check_adapter_process_health(force=True)
+        if isinstance(health, dict):
+            if health.get("error_dialog"):
+                return {
+                    "ok": False,
+                    "error": f"Game error dialog detected: {health['error_dialog']}",
+                    "in_battle": False,
+                    "game_error": str(health["error_dialog"]),
+                }
+            if health.get("running") is False:
+                return {
+                    "ok": False,
+                    "error": "Game process is no longer running.",
+                    "in_battle": False,
+                    "game_running": False,
+                }
 
         if not self._adapter.is_in_battle():
             return {"ok": False, "error": "Not currently in battle.", "in_battle": False}
@@ -554,6 +656,9 @@ class BattleSessionService:
         deadline = time.monotonic() + max_wait_seconds
         pickup_deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
+            health = self._check_adapter_process_health(force=True)
+            if isinstance(health, dict) and (health.get("error_dialog") or health.get("running") is False):
+                return
             if self._adapter.is_in_battle():
                 return
             if anim_fn():
@@ -580,8 +685,15 @@ class BattleSessionService:
         world: Dict[str, Any] = {"ok": True, "phase": "idle", "in_battle": False}
 
         for _ in range(max_polls):
-            world = self.observe_world(compact=True, wait_seconds=0.0, consume_inbox=False)
+            world = self.observe_world(
+                compact=True,
+                wait_seconds=0.0,
+                consume_inbox=False,
+                full_save_slots=False,
+            )
             phase = str(world.get("phase") or "idle")
+            if phase == "game_error" or world.get("game_running") is False:
+                return world
             if phase == "battle" or phase in _STABLE_NON_BATTLE_PHASES:
                 return world
             if phase == "idle":
@@ -645,14 +757,153 @@ class BattleSessionService:
         out["options"] = norm_opts
         return out
 
-    def _attach_save_slots(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Attach save slot metadata summary when adapter exposes `read_save_slots()`."""
+    @staticmethod
+    def _compact_save_slots(normalized: Dict[str, Any]) -> Dict[str, Any]:
+        """Compress `save_slots` to a lightweight summary for high-frequency compact observations."""
+        slots = [s for s in (normalized.get("slots") or []) if isinstance(s, dict)]
+        occupied_slots = normalized.get("occupied_slots")
+        if isinstance(occupied_slots, list):
+            occupied_count = len(occupied_slots)
+        else:
+            occupied_count = sum(1 for s in slots if s.get("exists"))
+
+        raw_empty = normalized.get("empty_slots")
+        if isinstance(raw_empty, list):
+            empty_slots = list(raw_empty[:5])
+        else:
+            empty_slots = [
+                s["slot_index"]
+                for s in slots
+                if not s.get("exists") and "slot_index" in s
+            ][:5]
+
+        summary: Dict[str, Any] = {
+            "seq": normalized.get("seq", 0),
+            "can_save": normalized.get("can_save"),
+            "can_load": normalized.get("can_load"),
+            "first_empty_slot": normalized.get("first_empty_slot", -1),
+            "current_turn": normalized.get("current_turn", 0),
+            "occupied_count": occupied_count,
+            "empty_slots": empty_slots,
+        }
+        for key in ("current_phase", "last_op_seq", "last_op_ok"):
+            if key in normalized:
+                summary[key] = normalized[key]
+        return summary
+
+    @staticmethod
+    def _compact_party_state(
+        party: Optional[Dict[str, Any]],
+        *,
+        compact: bool = True,
+        max_pool: int = 24,
+    ) -> Optional[Dict[str, Any]]:
+        """Compress large Rance 10 party/pool payloads when `compact=True` while preserving tactical value."""
+        if not isinstance(party, dict) or not compact:
+            return party
+
+        out = dict(party)
+
+        raw_bonuses = list(party.get("bonuses") or [])
+        bonus_avail_pts = int(party.get("bonus_avail_pts", 0) or 0)
+        if bonus_avail_pts == 0 and raw_bonuses:
+            out["bonuses"] = [
+                b for b in raw_bonuses if isinstance(b, dict) and (b.get("is_use") or b.get("is_enable"))
+            ]
+            out["bonuses_total"] = len(raw_bonuses)
+
+        raw_pool = [c for c in (party.get("pool") or []) if isinstance(c, dict)]
+        if len(raw_pool) > max_pool:
+            adv_elems = {str(e) for e in (party.get("advantage_elements") or []) if e}
+
+            def _card_key(card: Dict[str, Any], idx: int) -> str:
+                cid = str(card.get("card_id") or "").strip()
+                return cid if cid else f"__idx_{idx}"
+
+            def _max_heal_pct(card: Dict[str, Any]) -> int:
+                best = 0
+                for sk in card.get("skills") or []:
+                    if isinstance(sk, dict):
+                        hp_pct = int(sk.get("heal_pct", 0) or 0)
+                        if hp_pct > best:
+                            best = hp_pct
+                return best
+
+            def _atk_sort_key(item: tuple[int, Dict[str, Any]]) -> tuple[int, int, int]:
+                _, c = item
+                return (int(c.get("atk", 0) or 0), int(c.get("star", 0) or 0), int(c.get("hp", 0) or 0))
+
+            indexed = list(enumerate(raw_pool))
+            selected: List[Dict[str, Any]] = []
+            seen_keys: set[str] = set()
+
+            def _add_card(idx: int, card: Dict[str, Any]) -> None:
+                if len(selected) >= max_pool:
+                    return
+                k = _card_key(card, idx)
+                if k in seen_keys:
+                    return
+                seen_keys.add(k)
+                selected.append(card)
+
+            # 1. High-ATK cards matching dungeon advantage elements
+            if adv_elems:
+                adv_cards = [it for it in indexed if str(it[1].get("element") or "") in adv_elems]
+                adv_cards.sort(key=_atk_sort_key, reverse=True)
+                for idx, card in adv_cards[:8]:
+                    _add_card(idx, card)
+
+            # 2. Healer cards (highest heal_pct / ATK)
+            heal_cards = [it for it in indexed if _max_heal_pct(it[1]) > 0]
+            heal_cards.sort(
+                key=lambda it: (
+                    _max_heal_pct(it[1]),
+                    int(it[1].get("atk", 0) or 0),
+                    int(it[1].get("hp", 0) or 0),
+                ),
+                reverse=True,
+            )
+            for idx, card in heal_cards[:4]:
+                _add_card(idx, card)
+
+            # 3. Highest-ATK representative per organization (org_id)
+            best_by_org: Dict[int, tuple[int, Dict[str, Any]]] = {}
+            for idx, card in indexed:
+                oid = int(card.get("org_id", 0) or 0)
+                if oid <= 0:
+                    continue
+                cur = best_by_org.get(oid)
+                if cur is None or _atk_sort_key((idx, card)) > _atk_sort_key(cur):
+                    best_by_org[oid] = (idx, card)
+            for idx, card in sorted(best_by_org.values(), key=_atk_sort_key, reverse=True):
+                _add_card(idx, card)
+
+            # 4. Global top-ATK cards to fill up to max_pool
+            for idx, card in sorted(indexed, key=_atk_sort_key, reverse=True):
+                if len(selected) >= max_pool:
+                    break
+                _add_card(idx, card)
+
+            out["pool"] = selected
+            out["pool_total_count"] = len(raw_pool)
+            out["pool_truncated"] = True
+
+        return out
+
+    def _attach_save_slots(
+        self,
+        payload: Dict[str, Any],
+        *,
+        compact_slots: bool = False,
+    ) -> Dict[str, Any]:
+        """Attach save slot metadata (full or compact summary) when adapter exposes `read_save_slots()`."""
         if self._adapter is None:
             return payload
         read_slots = getattr(self._adapter, "read_save_slots", None)
         slots_data = read_slots() if callable(read_slots) else None
         if isinstance(slots_data, dict) and slots_data:
-            payload["save_slots"] = self._normalize_save_slots(slots_data)
+            normalized = self._normalize_save_slots(slots_data)
+            payload["save_slots"] = self._compact_save_slots(normalized) if compact_slots else normalized
         return payload
 
     def observe_world(
@@ -660,24 +911,54 @@ class BattleSessionService:
         compact: bool = True,
         wait_seconds: float = 0.0,
         consume_inbox: bool = True,
+        full_save_slots: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Unified observation across battle, card select, battle info, dialog, CP, title, quest map, and result."""
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
 
+        def _should_compact_slots(phase_name: str) -> bool:
+            if not compact or phase_name == "title":
+                return False
+            if full_save_slots is not None:
+                return not bool(full_save_slots)
+            # Keep full slot details for internal slot-lookup probes (`consume_inbox=False`), compact for MCP calls.
+            return bool(consume_inbox)
+
         deadline = time.monotonic() + max(0.0, min(15.0, float(wait_seconds)))
         while True:
+            health = self._check_adapter_process_health(force=True)
+            if isinstance(health, dict):
+                if health.get("error_dialog"):
+                    res: Dict[str, Any] = {
+                        "ok": True,
+                        "phase": "game_error",
+                        "in_battle": False,
+                        "game_running": bool(health.get("running", True)),
+                        "game_error": str(health["error_dialog"]),
+                    }
+                    self._sync_hud_world(res)
+                    return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+                if health.get("running") is False:
+                    res = {
+                        "ok": True,
+                        "phase": "idle",
+                        "in_battle": False,
+                        "game_running": False,
+                    }
+                    return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
             if self._adapter.is_in_battle():
                 raw_state = self._adapter.read_state()
                 enriched = self._merge_and_enrich(raw_state)
-                res: Dict[str, Any] = {
+                res = {
                     "ok": True,
                     "phase": "battle",
                     "in_battle": True,
                     "supports_turn_plan": self._adapter.supports_turn_plan(),
                     "state": enriched.to_prompt_dict(compact=compact),
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("battle"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -691,7 +972,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "card_select": annotated_cs,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("card_select"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -699,14 +980,15 @@ class BattleSessionService:
             bi = read_bi() if callable(read_bi) else None
             if bi:
                 read_party = getattr(self._adapter, "read_party_state", None)
+                raw_party = read_party() if callable(read_party) else None
                 res = {
                     "ok": True,
                     "phase": "battle_info",
                     "in_battle": False,
                     "battle_info": bi,
-                    "party": read_party() if callable(read_party) else None,
+                    "party": self._compact_party_state(raw_party, compact=compact),
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("battle_info"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -722,7 +1004,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "dialog": norm_ds,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("dialog_choice"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -735,7 +1017,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "cp_state": self._normalize_cp_state(cp),
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("cp_select"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -751,7 +1033,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "title": norm_ts,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("title"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -767,7 +1049,7 @@ class BattleSessionService:
                     "in_battle": False,
                     "food": norm_fd,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("food_ticket"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -783,7 +1065,23 @@ class BattleSessionService:
                     "in_battle": False,
                     "strategy": norm_strat,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("strategy_select"))
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
+            read_map_explore = getattr(self._adapter, "read_map_explore_state", None)
+            me = read_map_explore() if callable(read_map_explore) else None
+            if isinstance(me, dict) and (me.get("awaiting_explore") or me.get("active")):
+                norm_me = dict(me)
+                norm_me["awaiting_explore"] = True
+                norm_me["active"] = True
+                res = {
+                    "ok": True,
+                    "phase": "map_explore",
+                    "in_battle": False,
+                    "map_explore": norm_me,
+                }
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("map_explore"))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -791,15 +1089,17 @@ class BattleSessionService:
             ms = read_map() if callable(read_map) else None
             if ms:
                 read_party = getattr(self._adapter, "read_party_state", None)
+                raw_party = read_party() if callable(read_party) else None
                 selectable = ms.get("selectable") or []
+                map_phase = "quest_map_fork" if len(selectable) >= 2 else "quest_map"
                 res = {
                     "ok": True,
-                    "phase": "quest_map_fork" if len(selectable) >= 2 else "quest_map",
+                    "phase": map_phase,
                     "in_battle": False,
                     "map": ms,
-                    "party": read_party() if callable(read_party) else None,
+                    "party": self._compact_party_state(raw_party, compact=compact),
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots(map_phase))
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
@@ -812,19 +1112,30 @@ class BattleSessionService:
                     "in_battle": False,
                     "battle_result": br,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots("battle_result"))
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
             if time.monotonic() >= deadline:
                 anim_fn = getattr(self._adapter, "is_awaiting_animation", None)
+                idle_phase = "animating" if (callable(anim_fn) and anim_fn()) else "idle"
                 res = {
                     "ok": True,
-                    "phase": "animating" if (callable(anim_fn) and anim_fn()) else "idle",
+                    "phase": idle_phase,
                     "in_battle": False,
                 }
-                self._attach_save_slots(res)
+                self._attach_save_slots(res, compact_slots=_should_compact_slots(idle_phase))
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
             self._sleep_fn(0.2)
+
+    def _read_adapter_save_cmd_seq(self) -> Optional[int]:
+        """Read latest save/world command seq from either Rance 10 or RPG Maker adapter."""
+        if self._adapter is None:
+            return None
+        for attr in ("_last_save_cmd_seq", "_last_world_cmd_seq"):
+            raw = getattr(self._adapter, attr, None)
+            if isinstance(raw, int) and not isinstance(raw, bool):
+                return raw
+        return None
 
     def advance_world(
         self,
@@ -852,13 +1163,21 @@ class BattleSessionService:
         quest_id: int = 0,
         food_op: str = "pick_card",
         card_index: int = -1,
+        explore_action: str = "interact_event",
+        event_id: int = 0,
+        x: int = -1,
+        y: int = -1,
+        world_enabled: bool = False,
+        story_advance: str = "manual",
+        story_choices: str = "manual",
+        allow_map_explore: bool = False,
     ) -> Dict[str, Any]:
         """Execute a non-battle dungeon/prep/campaign action with optional Speak-Then-Act and fast-forward.
 
         Supported actions: `start_battle`, `advance_map`, `pick_card`, `apply_party_ops`,
         `set_auto_result`, `fast_forward`, `title_action`, `cp_select`, `dialog_choice`,
         `save_game`, `load_game`, `refresh_saves`, `set_auto_skip_unread`,
-        `select_quest`, `food_action`.
+        `select_quest`, `food_action`, `explore_map`, `set_world_config`.
         """
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
@@ -914,6 +1233,50 @@ class BattleSessionService:
                     "error": "food_action with food_op='pick_card' requires a non-negative integer `card_index`.",
                 }
 
+        if action == "explore_map":
+            norm_exp = str(explore_action or "").strip()
+            if norm_exp not in _VALID_EXPLORE_ACTIONS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Invalid explore_action '{norm_exp}'. "
+                        f"Expected one of {sorted(_VALID_EXPLORE_ACTIONS)}."
+                    ),
+                }
+            if norm_exp == "interact_event" and (
+                isinstance(event_id, bool) or not isinstance(event_id, int) or event_id <= 0
+            ):
+                return {
+                    "ok": False,
+                    "error": "explore_map with explore_action='interact_event' requires integer `event_id > 0`.",
+                }
+            if norm_exp == "move_to" and (
+                isinstance(x, bool)
+                or not isinstance(x, int)
+                or x < 0
+                or isinstance(y, bool)
+                or not isinstance(y, int)
+                or y < 0
+            ):
+                return {
+                    "ok": False,
+                    "error": "explore_map with explore_action='move_to' requires non-negative integers `x >= 0` and `y >= 0`.",
+                }
+
+        if action == "set_world_config":
+            norm_sa = str(story_advance or "manual").strip()
+            norm_sc = str(story_choices or "manual").strip()
+            if norm_sa not in _VALID_STORY_ADVANCE:
+                return {
+                    "ok": False,
+                    "error": f"Invalid story_advance '{norm_sa}'. Expected one of {sorted(_VALID_STORY_ADVANCE)}.",
+                }
+            if norm_sc not in _VALID_STORY_CHOICES:
+                return {
+                    "ok": False,
+                    "error": f"Invalid story_choices '{norm_sc}'. Expected one of {sorted(_VALID_STORY_CHOICES)}.",
+                }
+
         speech_sync: Optional[Dict[str, Any]] = None
         if say and say.strip():
             bridge = self._get_or_create_hud_bridge()
@@ -957,7 +1320,22 @@ class BattleSessionService:
                 except (TypeError, ValueError) as err:
                     return {"ok": False, "error": f"Invalid party_ops entry {op!r}: {err}"}
 
+        pre_save_phase: Optional[str] = None
+        pre_save_cmd_seq: Optional[int] = None
+        if action in ("save_game", "load_game"):
+            pre_save_cmd_seq = self._read_adapter_save_cmd_seq()
+            if action == "load_game":
+                pre_world = self.observe_world(
+                    compact=True,
+                    wait_seconds=0.0,
+                    consume_inbox=False,
+                    full_save_slots=False,
+                )
+                pre_save_phase = str(pre_world.get("phase") or "idle")
+
         ok = False
+        action_error: Optional[str] = None
+        action_supported: Optional[bool] = None
         if action == "start_battle":
             fn = getattr(self._adapter, "execute_battle_start", None)
             ok = bool(fn(seq, start_battle=True, ops=parsed_ops)) if callable(fn) else False
@@ -1003,6 +1381,29 @@ class BattleSessionService:
             norm_food_op = str(food_op or "").strip()
             target_card_idx = int(card_index) if norm_food_op == "pick_card" else -1
             ok = bool(fn(seq, norm_food_op, target_card_idx)) if callable(fn) else False
+        elif action == "explore_map":
+            fn = getattr(self._adapter, "execute_map_explore_action", None)
+            norm_exp = str(explore_action or "").strip()
+            ok = (
+                bool(fn(seq, norm_exp, event_id=int(event_id), x=int(x), y=int(y)))
+                if callable(fn)
+                else False
+            )
+        elif action == "set_world_config":
+            fn = getattr(self._adapter, "set_world_config", None)
+            if callable(fn):
+                ok = bool(
+                    fn(
+                        bool(world_enabled),
+                        story_advance=str(story_advance or "manual").strip(),
+                        story_choices=str(story_choices or "manual").strip(),
+                        allow_map_explore=bool(allow_map_explore),
+                    )
+                )
+                action_supported = True
+            else:
+                ok = True
+                action_supported = False
         elif action == "set_auto_result":
             ok = True
         elif action == "fast_forward":
@@ -1010,17 +1411,83 @@ class BattleSessionService:
         else:
             return {"ok": False, "error": f"Unknown world action '{action}'."}
 
-        if ok and action != "fast_forward" and wait_seconds > 0:
-            self._sleep_fn(0.35)
-        initial_wait = (
-            min(wait_seconds, 1.0) if action == "fast_forward" else (wait_seconds if ok else 0.0)
+        want_full_slots = action in ("save_game", "load_game", "refresh_saves")
+        consume_after = action not in (
+            "set_auto_skip_unread",
+            "set_auto_result",
+            "refresh_saves",
+            "set_world_config",
         )
-        consume_after = action not in ("set_auto_skip_unread", "set_auto_result", "refresh_saves")
-        world = self.observe_world(
-            compact=True,
-            wait_seconds=max(0.0, initial_wait),
-            consume_inbox=consume_after,
-        )
+
+        if ok and action in ("save_game", "load_game"):
+            sent_cmd_seq = self._read_adapter_save_cmd_seq()
+            tracks_cmd_seq = (
+                sent_cmd_seq is not None
+                and sent_cmd_seq > 0
+                and (pre_save_cmd_seq is None or sent_cmd_seq != pre_save_cmd_seq)
+            )
+            if wait_seconds > 0 and tracks_cmd_seq:
+                poll_step = 0.2
+                wait_budget = max(0.0, min(15.0, float(wait_seconds)))
+                deadline = time.monotonic() + wait_budget
+                max_polls = max(2, int(wait_budget / poll_step) + 2)
+                for _ in range(max_polls):
+                    probe = self.observe_world(
+                        compact=True,
+                        wait_seconds=0.0,
+                        consume_inbox=False,
+                        full_save_slots=True,
+                    )
+                    probe_phase = str(probe.get("phase") or "idle")
+                    if probe_phase == "game_error" or probe.get("game_running") is False:
+                        break
+                    slots_now = probe.get("save_slots")
+                    if isinstance(slots_now, dict) and slots_now.get("last_op_seq") == sent_cmd_seq:
+                        break
+                    if (
+                        action == "load_game"
+                        and pre_save_phase is not None
+                        and probe_phase != pre_save_phase
+                        and probe_phase not in ("idle", "animating")
+                    ):
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    self._sleep_fn(poll_step)
+
+            world = self.observe_world(
+                compact=True,
+                wait_seconds=0.0,
+                consume_inbox=consume_after,
+                full_save_slots=True,
+            )
+            slots_final = world.get("save_slots")
+            if isinstance(slots_final, dict):
+                last_op_seq = slots_final.get("last_op_seq")
+                last_op_ok = slots_final.get("last_op_ok")
+                if tracks_cmd_seq and last_op_seq == sent_cmd_seq and _is_op_failed(last_op_ok):
+                    ok = False
+                    action_error = (
+                        f"Game engine rejected {action} at current phase "
+                        f"(last_op_seq={last_op_seq}, last_op_ok={last_op_ok})."
+                    )
+                elif not tracks_cmd_seq and _is_op_failed(last_op_ok):
+                    ok = False
+                    action_error = (
+                        f"Game engine rejected {action} at current phase (last_op_ok={last_op_ok})."
+                    )
+        else:
+            if ok and action != "fast_forward" and wait_seconds > 0:
+                self._sleep_fn(0.35)
+            initial_wait = (
+                min(wait_seconds, 1.0) if action == "fast_forward" else (wait_seconds if ok else 0.0)
+            )
+            world = self.observe_world(
+                compact=True,
+                wait_seconds=max(0.0, initial_wait),
+                consume_inbox=consume_after,
+                full_save_slots=want_full_slots,
+            )
 
         ff_limit = int(fast_forward_max_tiles or 0)
         if action == "fast_forward" and ff_limit <= 0:
@@ -1033,6 +1500,12 @@ class BattleSessionService:
         if ok and ff_limit > 0:
             map_exec_fn = getattr(self._adapter, "execute_map_selection", None)
             while len(fast_forwarded) < ff_limit:
+                if world.get("phase") == "game_error":
+                    ff_stop_reason = "game_error"
+                    break
+                if world.get("game_running") is False:
+                    ff_stop_reason = "game_not_running"
+                    break
                 if world.get("hud_paused"):
                     ff_stop_reason = "hud_paused"
                     break
@@ -1069,9 +1542,14 @@ class BattleSessionService:
                 world = self.observe_world(
                     compact=True,
                     wait_seconds=min(wait_seconds, 2.5) if wait_seconds > 0 else 0.0,
+                    full_save_slots=False,
                 )
 
         result: Dict[str, Any] = {"ok": ok, "action": action, "world": world}
+        if action_supported is not None:
+            result["supported"] = action_supported
+        if action_error is not None:
+            result["error"] = action_error
         if speech_sync is not None:
             result["speech_sync"] = speech_sync
         if action == "fast_forward" or int(fast_forward_max_tiles or 0) > 0:
@@ -1165,11 +1643,14 @@ class BattleSessionService:
         if not steps:
             return {"ok": False, "error": "steps must be a non-empty list of action dicts."}
 
-        max_steps = self.config.engine.max_plan_steps
+        supports_plan = bool(self._adapter.supports_turn_plan())
+        max_steps = self.config.engine.max_plan_steps if supports_plan else 1
         trimmed_steps = steps[:max_steps]
+        truncated_for_single_step = (not supports_plan) and len(steps) > 1
         executed_trace: List[Dict[str, Any]] = []
         stopped_reason: Optional[str] = None
         initial_turn: Optional[int] = None
+        initial_active_actor: Optional[str] = None
         speech_sync: Optional[Dict[str, Any]] = None
         announced_before = False
 
@@ -1225,12 +1706,18 @@ class BattleSessionService:
         settled_after_exit = False
 
         for idx, raw_step in enumerate(trimmed_steps):
+            health = self._check_adapter_process_health(force=True)
+            if isinstance(health, dict) and (health.get("error_dialog") or health.get("running") is False):
+                settled_after_exit = True
+                stopped_reason = self._classify_non_battle_stop_reason()
+                break
+
             if not self._adapter.is_in_battle():
                 if executed_trace:
                     self._wait_until_post_step_settled(max_wait_seconds=10.0)
                 if not self._adapter.is_in_battle():
                     settled_after_exit = True
-                    stopped_reason = "Battle ended during turn plan."
+                    stopped_reason = self._classify_non_battle_stop_reason()
                     break
 
             try:
@@ -1244,12 +1731,24 @@ class BattleSessionService:
                 break
 
             curr_raw = self._adapter.read_state()
+            curr_active = _active_actor_key(curr_raw)
             if initial_turn is None:
                 initial_turn = curr_raw.turn
+                initial_active_actor = curr_active
             elif curr_raw.turn != initial_turn:
                 stopped_reason = (
                     f"Turn advanced ({initial_turn} -> {curr_raw.turn}) before step #{idx + 1}; "
                     "stopping so the agent can plan the new turn."
+                )
+                break
+            elif (
+                initial_active_actor is not None
+                and curr_active is not None
+                and curr_active != initial_active_actor
+            ):
+                stopped_reason = (
+                    f"Active actor changed ({initial_active_actor} -> {curr_active}) before step #{idx + 1}; "
+                    "stopping so the agent can plan for the next actor."
                 )
                 break
 
@@ -1260,8 +1759,15 @@ class BattleSessionService:
 
             executed_trace.append(step_res)
 
+        if truncated_for_single_step and executed_trace and stopped_reason is None:
+            stopped_reason = "Adapter does not support multi-step turn plans; executed 1 step only."
+
         if executed_trace and not settled_after_exit and not self._adapter.is_in_battle():
             self._wait_until_post_step_settled(max_wait_seconds=10.0)
+            if not self._adapter.is_in_battle() and stopped_reason is None:
+                post_reason = self._classify_non_battle_stop_reason()
+                if post_reason != "Battle ended during turn plan.":
+                    stopped_reason = post_reason
 
         obs = self.observe_battle(compact=compact)
         if self._hud_bridge is not None and executed_trace and not announced_before:

@@ -87,3 +87,32 @@ voice:
   ptt_hotkey: "right ctrl"
   stt_model_dir: ".cache/stt/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
   stt_language: "zh"
+
+automation:
+  # 跨引擎总控模式：
+  # - "battle_only": 仅自动接管战斗（默认），剧情/地图/分支/养成/存取档全部交由玩家手动操作
+  # - "autonomous": 全自主运营（自动推进探索、剧情、分支与养成，存取档默认弹框确认）
+  mode: "battle_only"
+  # 以下细粒度开关设为 null 时自动跟随 mode 预设；显式赋值则精准覆盖对应项：
+  # 剧情文本推进: "manual"（全留玩家自己看/点） | "skip_read_only"（只跳已读） | "auto_all"（全自动过无选项剧情）
+  story_advance: null
+  # 剧情/对话选项: "manual"（不代点） | "confirm"（AI给建议并等玩家确认） | "auto"（AI自主拍板，高危词仍转人工）
+  story_choices: null
+  # 是否允许自动推图 / RPG Maker 大地图自主探索（true / false）
+  allow_map_explore: null
+  # 地图分岔路口策略: "manual" | "confirm" | "auto"
+  map_fork_policy: null
+  # 是否允许大战略/据点选关（Rance 10）
+  allow_strategy_select: null
+  # 是否允许食券强化与周目 CP 加点
+  allow_growth_and_camp: null
+  # 是否允许自动调整编队与加成
+  allow_party_management: null
+  # 存取档与标题画面策略: "disabled"（不触碰） | "confirm"（严格确认槽位） | "auto_dedicated_slot"（仅自动读写专属槽，未配有效槽自动降级为 confirm）
+  save_load_policy: null
+  # 专属存档槽编号（0~998；仅 save_load_policy="auto_dedicated_slot" 时生效）
+  dedicated_save_slot: null
+  # 进入新战略回合时是否提示存档确认
+  prompt_save_on_turn_change: true
+  # 击败 BOSS 后是否提示存档确认
+  prompt_save_after_boss: true

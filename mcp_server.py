@@ -145,8 +145,9 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             "Observe the current live game phase across battle, treasure card selection (card_select), "
             "pre-battle briefing (battle_info), dialog choices (dialog_choice), CP bonus setup (cp_select), "
             "title screen (title), food-ticket upgrades (food_ticket), grand strategy / basecamp quest "
-            "selection (strategy_select), quest map routes (quest_map / quest_map_fork), and battle result, "
-            "plus optional `save_slots` summary when exposed by the adapter."
+            "selection (strategy_select), RPG Maker map exploration (map_explore), quest map routes "
+            "(quest_map / quest_map_fork), and battle result, plus optional `save_slots` summary when "
+            "exposed by the adapter."
         ),
     )
     def observe_world(
@@ -163,7 +164,7 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             "-> execute action ('start_battle', 'advance_map', 'pick_card', 'apply_party_ops', "
             "'set_auto_result', 'fast_forward', 'title_action', 'cp_select', 'dialog_choice', "
             "'save_game', 'load_game', 'refresh_saves', 'set_auto_skip_unread', 'select_quest', "
-            "or 'food_action') -> optionally auto-advance "
+            "'food_action', 'explore_map', or 'set_world_config') -> optionally auto-advance "
             "consecutive single-path `quest_map` tiles (`fast_forward_max_tiles > 0`). "
             "Note: `save_game` and `load_game` strictly require `confirmed=True` and `slot >= 0`."
         ),
@@ -193,6 +194,14 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         quest_id: int = 0,
         food_op: str = "pick_card",
         card_index: int = -1,
+        explore_action: str = "interact_event",
+        event_id: int = 0,
+        x: int = -1,
+        y: int = -1,
+        world_enabled: bool = False,
+        story_advance: str = "manual",
+        story_choices: str = "manual",
+        allow_map_explore: bool = False,
     ) -> Dict[str, Any]:
         return svc.advance_world(
             action=action,
@@ -219,6 +228,14 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             quest_id=quest_id,
             food_op=food_op,
             card_index=card_index,
+            explore_action=explore_action,
+            event_id=event_id,
+            x=x,
+            y=y,
+            world_enabled=world_enabled,
+            story_advance=story_advance,
+            story_choices=story_choices,
+            allow_map_explore=allow_map_explore,
         )
 
     @server.tool(

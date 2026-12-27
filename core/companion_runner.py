@@ -24,7 +24,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.campaign_journal import CampaignJournal, DEFAULT_JOURNAL_DIR
-from core.config import AppConfig, LLMConfig, load_config
+from core.config import (
+    AppConfig,
+    AutomationConfig,
+    LLMConfig,
+    ResolvedAutomationPolicy,
+    load_config,
+)
 from core.mcp_service import BattleSessionService
 from core.pet_overlay_ui import match_spoken_save_confirm
 from core.voice import match_spoken_fork_choice
@@ -56,6 +62,15 @@ _BATTLE_SYSTEM_PROMPT = (
     "3. 若存在 pending_directive，在合法前提下优先满足该玩家指令。\n"
     "4. 优先针对敌方弱点、威胁意图与护盾制定击杀/破防/保命连招；AP用尽或无收益动作时以 end_turn 收尾。\n"
     "5. 只输出严格JSON：{\"steps\":[\"action_id\",...],\"say\":\"15-25字自然口语播报\"}。"
+)
+
+_SINGLE_STEP_BATTLE_SYSTEM_PROMPT = (
+    "你是单机RPG实时战术伴游AI。为当前行动角色（allies 中 is_active=true）从 usable_skills 中选择1个最优技能或道具并口语播报。\n"
+    "硬性约束：\n"
+    "1. action_id 必须存在于 usable_skills 中；若该动作存在非空 valid_targets，则 target_id 必须是其中之一，否则置为 null。\n"
+    "2. 严格遵守 MP/TP/AP 等资源消耗；队友血量危险或阵亡时优先使用治疗/复活技能并指定对应友方 target_id。\n"
+    "3. 若存在 pending_directive，在合法前提下优先满足该玩家指令。\n"
+    "4. 只输出严格JSON，包含 steps（仅1个含 action_id 与 target_id 的对象）和 say（15-25字自然口语）两个键。"
 )
 
 _FORK_SYSTEM_PROMPT = (
@@ -97,6 +112,23 @@ _DIALOG_CHOICE_SYSTEM_PROMPT = (
     "1. option_index 必须是输入 options 中存在的整数 index；reason 控制在15字以内。\n"
     "2. say 控制在15-25字，自然口语说明选了哪项及理由。\n"
     "3. 只输出严格JSON：{\"option_index\":0,\"reason\":\"...\",\"say\":\"...\"}。"
+)
+
+_DIALOG_CONFIRM_SYSTEM_PROMPT = (
+    "你是单机RPG剧情选项顾问。根据周目日记摘要、弹窗类型与可选项，推荐最合适的一项并征求玩家确认。\n"
+    "硬性约束：\n"
+    "1. option_index 必须是输入 options 中存在的整数 index；reason 控制在15字以内。\n"
+    "2. say 控制在18-28字，自然口语说出推荐项与理由并询问玩家确认。\n"
+    "3. 只输出严格JSON，包含 option_index、reason、say 三个键。"
+)
+
+_MAP_EXPLORE_SYSTEM_PROMPT = (
+    "你是单机RPG大地图自主探索AI。根据当前地图坐标、队伍状态、可达事件/出口与周目目标，决定下一步探索行动。\n"
+    "硬性约束：\n"
+    "1. explore_action 仅可为 interact_event、move_to 或 recover_heal；若 needs_heal 且 can_heal_out_of_battle 为真则优先 recover_heal。\n"
+    "2. 选 interact_event 时 event_id 必须是输入 events 或 exits 中 reachable=true 的整数 event_id，优先探索 visited=false 目标；选 move_to 时给出合法非负整数 x 与 y。\n"
+    "3. next_goal 用15字以内概括下一步探索目标；say 用15-25字自然口语说明去向与理由。\n"
+    "4. 只输出严格JSON，包含 explore_action、event_id、x、y、next_goal、say 六个键。"
 )
 
 _CP_SELECT_SYSTEM_PROMPT = (
@@ -166,6 +198,24 @@ _SAVE_REQUEST_PHRASES = ("存档", "存个档", "存一下档", "保存一下", 
 _LOAD_REQUEST_PHRASES = ("读档", "读个档", "读取存档", "读一下档", "加载存档", "帮我读档")
 _MAX_SAVE_SLOT = 999
 _DANGEROUS_DIALOG_KEYWORDS = ("覆盖", "删除", "放弃", "结束", "初始化", "重置", "消去", "破弃")
+_DIALOG_CANCEL_PHRASES = (
+    "取消",
+    "算了",
+    "我自己点",
+    "我自己选",
+    "自己点",
+    "自己选",
+    "先不选",
+    "别选",
+    "不用选",
+    "不用你选",
+    "我来点",
+)
+
+
+def _is_op_failed(val: Any) -> bool:
+    """Treat both boolean False and integer 0 as explicit engine rejection/failure."""
+    return val is False or (isinstance(val, int) and val == 0)
 
 _NORMAL_RARITY = frozenset({"", "normal", "0", "通常", "common", "普通"})
 _RARE_RANK = {
@@ -454,8 +504,24 @@ def _pick_default_target(action: Dict[str, Any], state: Dict[str, Any]) -> Optio
     valid_targets = list(action.get("valid_targets") or [])
     if not valid_targets:
         return None
+    category = str(action.get("category") or "").lower()
+    allies = [a for a in (state.get("allies") or []) if isinstance(a, dict) and a.get("id")]
+    ally_map = {str(a["id"]): a for a in allies}
+    valid_allies = [ally_map[tid] for tid in valid_targets if tid in ally_map]
+    if valid_allies and (category in ("heal", "support") or len(valid_allies) == len(valid_targets)):
+        alive_allies = [a for a in valid_allies if int(a.get("hp", 0) or 0) > 0]
+        pool = alive_allies or valid_allies
+        most_hurt = min(
+            pool,
+            key=lambda a: (
+                int(a.get("hp", 0) or 0) / max(1, int(a.get("max_hp", 1) or 1)),
+                int(a.get("hp", 0) or 0),
+            ),
+        )
+        return str(most_hurt["id"])
+
     enemies = list(state.get("enemies") or [])
-    alive_enemy_ids = [str(e.get("id")) for e in enemies if int(e.get("hp", 0)) > 0 and e.get("id")]
+    alive_enemy_ids = [str(e.get("id")) for e in enemies if isinstance(e, dict) and int(e.get("hp", 0) or 0) > 0 and e.get("id")]
     for tid in alive_enemy_ids:
         if tid in valid_targets:
             return tid
@@ -467,15 +533,16 @@ def sanitize_battle_steps(
     battle_state: Dict[str, Any],
     *,
     max_plan_steps: int = 6,
+    allow_append_end_turn: bool = True,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """Validate and budget-clamp LLM battle steps; return `(steps, used_fallback)`.
 
     Hard safety rules:
     1. Reject unknown, unusable, or 0-remaining-use action_ids.
-    2. Track cumulative resource costs (especially AP) so total cost never exceeds current budget.
+    2. Track cumulative resource costs (AP/MP/TP) so total cost never exceeds current budget.
     3. Prevent mindless repetition of the same skill beyond `remaining_uses` (or 1 when unspecified).
     4. Auto-fill valid `target_id` when required, or force `None` when action takes no single target.
-    5. If all steps are invalid or empty, fall back to the highest estimated damage usable skill + `end_turn`.
+    5. If all steps are invalid or empty, fall back to the highest-priority usable skill (+ `end_turn` only when allowed).
     """
     actions = list(battle_state.get("available_actions") or [])
     usable_map: Dict[str, Dict[str, Any]] = {}
@@ -499,6 +566,22 @@ def sanitize_battle_steps(
             remaining_res[str(k)] = int(v)
         except (TypeError, ValueError):
             pass
+
+    # Also seed MP/TP from active ally (RPG Maker MV/MZ actor-level resources) if absent from shared resources
+    for al in battle_state.get("allies") or []:
+        if not isinstance(al, dict):
+            continue
+        ex = al.get("extra") if isinstance(al.get("extra"), dict) else {}
+        if bool(al.get("is_active", False)) or bool(ex.get("is_active", False)):
+            for res_k, field_k in (("MP", "mp"), ("TP", "tp")):
+                if res_k not in remaining_res:
+                    raw_val = al.get(field_k) if al.get(field_k) is not None else ex.get(field_k)
+                    if raw_val is not None and not isinstance(raw_val, bool):
+                        try:
+                            remaining_res[res_k] = int(raw_val)
+                        except (TypeError, ValueError):
+                            pass
+            break
 
     def _can_afford(act: Dict[str, Any], res_pool: Dict[str, int]) -> bool:
         cost = act.get("cost") if isinstance(act.get("cost"), dict) else {}
@@ -531,7 +614,12 @@ def sanitize_battle_steps(
 
     sanitized: List[Dict[str, Any]] = []
     used_counts: Dict[str, int] = {}
-    step_list = raw_steps if isinstance(raw_steps, list) else []
+    if isinstance(raw_steps, list):
+        step_list = raw_steps
+    elif isinstance(raw_steps, (dict, str)):
+        step_list = [raw_steps]
+    else:
+        step_list = []
 
     for item in step_list:
         if len(sanitized) >= max(1, int(max_plan_steps)):
@@ -568,9 +656,14 @@ def sanitize_battle_steps(
         sanitized.append(_make_step(act, req_target))
 
     if sanitized:
-        # If player still hasn't ended turn and no other usable non-end_turn skill is affordable, append end_turn
+        # Append end_turn only when multi-step turn planning is active and no more actions are affordable
         last_aid = sanitized[-1]["action_id"]
-        if end_turn_id and last_aid != end_turn_id and len(sanitized) < max(1, int(max_plan_steps)):
+        if (
+            allow_append_end_turn
+            and end_turn_id
+            and last_aid != end_turn_id
+            and len(sanitized) < max(1, int(max_plan_steps))
+        ):
             any_more_affordable = False
             for aid, act in usable_map.items():
                 if aid == end_turn_id:
@@ -584,7 +677,7 @@ def sanitize_battle_steps(
                 sanitized.append(_make_step(usable_map[end_turn_id], None))
         return sanitized, False
 
-    # Fallback: pick highest estimated damage affordable skill + end_turn
+    # Fallback: pick highest estimated damage affordable skill (+ end_turn only when allowed)
     fallback_steps: List[Dict[str, Any]] = []
     candidates = [
         act
@@ -596,7 +689,13 @@ def sanitize_battle_steps(
         best = candidates[0]
         _deduct(best, remaining_res)
         fallback_steps.append(_make_step(best, None))
-    if end_turn_id and len(fallback_steps) < max(1, int(max_plan_steps)):
+    if (
+        allow_append_end_turn
+        and end_turn_id
+        and len(fallback_steps) < max(1, int(max_plan_steps))
+    ):
+        fallback_steps.append(_make_step(usable_map[end_turn_id], None))
+    elif not fallback_steps and end_turn_id:
         fallback_steps.append(_make_step(usable_map[end_turn_id], None))
     return fallback_steps, True
 
@@ -637,10 +736,11 @@ class CompanionRunner:
         poll_interval: float = 0.25,
         sleep_fn: Callable[[float], None] = time.sleep,
         log_fn: Optional[Callable[[str], None]] = None,
-        autonomous: bool = False,
+        autonomous: Optional[bool] = None,
         journal_dir: str | Path = DEFAULT_JOURNAL_DIR,
         auto_skip_unread: Optional[bool] = None,
-        auto_save_prompt: bool = True,
+        auto_save_prompt: Optional[bool] = None,
+        automation_policy: Optional[ResolvedAutomationPolicy] = None,
     ) -> None:
         self.service = service
         self.llm = llm
@@ -649,14 +749,75 @@ class CompanionRunner:
         self._sleep_fn = sleep_fn
         self._log_fn: Callable[[str], None] = log_fn or (lambda line: print(line, flush=True))
 
-        self.autonomous: bool = bool(autonomous)
-        self.journal_dir: Path = Path(journal_dir)
-        self.auto_skip_unread: bool = (
-            bool(auto_skip_unread) if auto_skip_unread is not None else self.autonomous
+        adapter = getattr(service, "_adapter", None)
+        has_world_config = adapter is not None and callable(getattr(adapter, "set_world_config", None))
+        explicit_cfg_automation = (
+            "automation" in self.config.model_fields_set
+            or bool(self.config.automation.model_fields_set)
         )
-        self.auto_save_prompt: bool = bool(auto_save_prompt)
+
+        self._legacy_autonomous_skip_read_only = False
+        if automation_policy is not None:
+            policy = automation_policy.model_copy()
+            if auto_skip_unread is True:
+                policy.story_advance = "auto_all"
+            elif auto_skip_unread is False and policy.story_advance == "auto_all":
+                policy.story_advance = "skip_read_only"
+            if auto_save_prompt is not None:
+                policy.prompt_save_on_turn_change = bool(auto_save_prompt)
+            self._explicit_automation_configured = True
+            self._legacy_companion_defaults = False
+        elif explicit_cfg_automation:
+            auto_cfg = self.config.automation.model_copy()
+            if autonomous is True:
+                auto_cfg.mode = "autonomous"
+            elif autonomous is False and "mode" not in self.config.automation.model_fields_set:
+                auto_cfg.mode = "battle_only"
+            policy = auto_cfg.resolve_effective()
+            if auto_skip_unread is True:
+                policy.story_advance = "auto_all"
+            elif auto_skip_unread is False and policy.story_advance == "auto_all":
+                policy.story_advance = "skip_read_only"
+            if auto_save_prompt is not None:
+                policy.prompt_save_on_turn_change = bool(auto_save_prompt)
+            self._explicit_automation_configured = True
+            self._legacy_companion_defaults = False
+        elif autonomous is True:
+            policy = AutomationConfig(mode="autonomous").resolve_effective()
+            if auto_skip_unread is False:
+                policy.story_advance = "skip_read_only"
+                self._legacy_autonomous_skip_read_only = True
+            elif auto_skip_unread is True:
+                policy.story_advance = "auto_all"
+            if auto_save_prompt is not None:
+                policy.prompt_save_on_turn_change = bool(auto_save_prompt)
+            self._explicit_automation_configured = True
+            self._legacy_companion_defaults = False
+        else:
+            policy = AutomationConfig(mode="battle_only").resolve_effective()
+            if auto_skip_unread is True:
+                policy.story_advance = "auto_all"
+            if auto_save_prompt is not None:
+                policy.prompt_save_on_turn_change = bool(auto_save_prompt)
+            self._explicit_automation_configured = False
+            if not has_world_config:
+                # Backward compatibility for legacy Rance 10 companion mode (`autonomous=False` without explicit policy)
+                policy.allow_map_explore = True
+                policy.map_fork_policy = "confirm"
+                self._legacy_companion_defaults = True
+            else:
+                self._legacy_companion_defaults = False
+
+        self.policy: ResolvedAutomationPolicy = policy
+        self.autonomous: bool = self.policy.mode == "autonomous"
+        self.journal_dir: Path = Path(journal_dir)
+        self.auto_skip_unread: bool = self.policy.story_advance == "auto_all"
+        self.auto_save_prompt: bool = bool(self.policy.prompt_save_on_turn_change)
         self._auto_skip_synced: bool = False
         self._auto_result_synced: bool = False
+        self._world_config_synced: bool = False
+        self._last_explored_map_id: Optional[int] = None
+        self._dismissed_dialog_seq: Optional[int] = None
 
         self.journal: CampaignJournal = CampaignJournal(slot=None, base_dir=self.journal_dir)
         self._planned_slot: Optional[int] = None
@@ -716,36 +877,147 @@ class CompanionRunner:
         except Exception:
             pass
 
-    def _sync_auto_skip_unread_once(self) -> None:
+    def _is_rpgmaker_world_adapter(self) -> bool:
         adapter = getattr(self.service, "_adapter", None)
-        if not self._auto_skip_synced and self.auto_skip_unread:
-            self._auto_skip_synced = True
-            if adapter is not None and callable(getattr(adapter, "set_auto_skip_unread", None)):
+        if adapter is None:
+            return False
+        if callable(getattr(adapter, "set_world_config", None)):
+            return True
+        return "rpgmaker" in str(getattr(adapter, "name", "") or "").lower()
+
+    def _min_writable_save_slot(self) -> int:
+        """RPG Maker manual save slots are 1-based (slot 0 is MZ autosave); Rance 10 is 0-based."""
+        return 1 if self._is_rpgmaker_world_adapter() else 0
+
+    def _effective_save_load_policy(self) -> str:
+        """Resolve runtime save/load policy with adapter-aware slot safety guard."""
+        sl = self.policy.effective_save_load_policy()
+        if sl == "auto_dedicated_slot":
+            ded = self.policy.dedicated_save_slot
+            if ded is None or isinstance(ded, bool) or int(ded) < self._min_writable_save_slot():
+                return "confirm"
+        return sl
+
+    def _sync_automation_flags_once(self) -> None:
+        adapter = getattr(self.service, "_adapter", None)
+        if adapter is None:
+            return
+
+        # 1) RPG Maker / unified world_config adapters
+        if callable(getattr(adapter, "set_world_config", None)):
+            if not self._world_config_synced:
+                self._world_config_synced = True
+                world_enabled = (
+                    self.policy.mode == "autonomous"
+                    or self.policy.allow_map_explore
+                    or self.policy.story_advance != "manual"
+                    or self.policy.story_choices != "manual"
+                    or self._effective_save_load_policy() != "disabled"
+                )
                 try:
                     self.service.advance_world(
-                        action="set_auto_skip_unread",
-                        auto_skip_unread=True,
+                        action="set_world_config",
+                        world_enabled=world_enabled,
+                        story_advance=self.policy.story_advance,
+                        story_choices=self.policy.story_choices,
+                        allow_map_explore=self.policy.allow_map_explore,
                         wait_seconds=0.0,
                         wait_for_speech="none",
                     )
                 except Exception:
                     pass
-        if not self._auto_result_synced and self.autonomous:
-            self._auto_result_synced = True
-            if adapter is not None and (
-                callable(getattr(adapter, "set_auto_advance_result", None))
-                or callable(getattr(adapter, "set_auto_skip_summary", None))
-            ):
-                try:
-                    self.service.advance_world(
-                        action="set_auto_result",
-                        auto_result=True,
-                        auto_skip_summary=True,
-                        wait_seconds=0.0,
-                        wait_for_speech="none",
-                    )
-                except Exception:
-                    pass
+            return
+
+        # 2) Rance 10 adapters (`set_auto_skip_unread` / `set_auto_result`)
+        story_adv = self.policy.story_advance
+        if story_adv == "auto_all":
+            if not self._auto_skip_synced:
+                self._auto_skip_synced = True
+                if callable(getattr(adapter, "set_auto_skip_unread", None)):
+                    try:
+                        self.service.advance_world(
+                            action="set_auto_skip_unread",
+                            auto_skip_unread=True,
+                            wait_seconds=0.0,
+                            wait_for_speech="none",
+                        )
+                    except Exception:
+                        pass
+            if not self._auto_result_synced:
+                self._auto_result_synced = True
+                if callable(getattr(adapter, "set_auto_advance_result", None)) or callable(
+                    getattr(adapter, "set_auto_skip_summary", None)
+                ):
+                    try:
+                        self.service.advance_world(
+                            action="set_auto_result",
+                            auto_result=True,
+                            auto_skip_summary=True,
+                            wait_seconds=0.0,
+                            wait_for_speech="none",
+                        )
+                    except Exception:
+                        pass
+        elif story_adv == "skip_read_only":
+            if not self._auto_skip_synced:
+                self._auto_skip_synced = True
+                if callable(getattr(adapter, "set_auto_skip_unread", None)):
+                    try:
+                        self.service.advance_world(
+                            action="set_auto_skip_unread",
+                            auto_skip_unread=False,
+                            wait_seconds=0.0,
+                            wait_for_speech="none",
+                        )
+                    except Exception:
+                        pass
+            if not self._auto_result_synced:
+                self._auto_result_synced = True
+                want_auto_res: Optional[bool] = True if self._legacy_autonomous_skip_read_only else None
+                if callable(getattr(adapter, "set_auto_skip_summary", None)) or (
+                    want_auto_res is not None and callable(getattr(adapter, "set_auto_advance_result", None))
+                ):
+                    try:
+                        self.service.advance_world(
+                            action="set_auto_result",
+                            auto_result=want_auto_res,
+                            auto_skip_summary=True,
+                            wait_seconds=0.0,
+                            wait_for_speech="none",
+                        )
+                    except Exception:
+                        pass
+        else:
+            # story_advance == "manual": actively clear residual auto-skip flags when explicitly configured
+            if self._explicit_automation_configured:
+                if not self._auto_skip_synced:
+                    self._auto_skip_synced = True
+                    if callable(getattr(adapter, "set_auto_skip_unread", None)):
+                        try:
+                            self.service.advance_world(
+                                action="set_auto_skip_unread",
+                                auto_skip_unread=False,
+                                wait_seconds=0.0,
+                                wait_for_speech="none",
+                            )
+                        except Exception:
+                            pass
+                if not self._auto_result_synced:
+                    self._auto_result_synced = True
+                    if callable(getattr(adapter, "set_auto_skip_summary", None)):
+                        try:
+                            self.service.advance_world(
+                                action="set_auto_result",
+                                auto_result=None,
+                                auto_skip_summary=False,
+                                wait_seconds=0.0,
+                                wait_for_speech="none",
+                            )
+                        except Exception:
+                            pass
+
+    def _sync_auto_skip_unread_once(self) -> None:
+        self._sync_automation_flags_once()
 
     def _save_journal_if_bound(self) -> None:
         if self.journal.slot is not None and self.journal.slot >= 0:
@@ -858,7 +1130,7 @@ class CompanionRunner:
         """Fetch fresh save_slots snapshot, calling `refresh_saves` first when missing or ambiguous."""
         if isinstance(world, dict) and isinstance(world.get("save_slots"), dict) and world["save_slots"]:
             snap = dict(world["save_slots"])
-            if need_key is None or isinstance(snap.get(need_key), bool):
+            if isinstance(snap.get("slots"), list) and (need_key is None or isinstance(snap.get(need_key), bool)):
                 self._last_save_slots = snap
                 return snap
 
@@ -894,14 +1166,14 @@ class CompanionRunner:
         return None
 
     @classmethod
-    def _resolve_first_empty_slot(cls, save_slots: Dict[str, Any]) -> int:
+    def _resolve_first_empty_slot(cls, save_slots: Dict[str, Any], *, min_slot: int = 0) -> int:
         raw_first = save_slots.get("first_empty_slot")
-        if raw_first is not None and not isinstance(raw_first, bool) and int(raw_first) >= 0:
+        if raw_first is not None and not isinstance(raw_first, bool) and int(raw_first) >= min_slot:
             return int(raw_first)
         for item in list(save_slots.get("slots") or []):
             if isinstance(item, dict) and not item.get("exists"):
                 s_num = cls._slot_num(item)
-                if s_num is not None and s_num >= 0:
+                if s_num is not None and s_num >= min_slot:
                     return s_num
         return -1
 
@@ -935,19 +1207,70 @@ class CompanionRunner:
             self._log("存档受限", llm_ms=0, decision=f"can_save={save_slots.get('can_save')}", say=say, status="已跳过")
             return {"ok": False, "reason": "cannot_save", "say": say}
 
+        min_slot = self._min_writable_save_slot()
         slots_list = [s for s in (save_slots.get("slots") or []) if isinstance(s, dict)]
         save_seq = int(save_slots.get("seq", 0) or 0)
-        first_empty = self._resolve_first_empty_slot(save_slots)
-        if self.journal.slot is not None and 0 <= self.journal.slot < _MAX_SAVE_SLOT:
+        first_empty = self._resolve_first_empty_slot(save_slots, min_slot=min_slot)
+        if self.journal.slot is not None and min_slot <= self.journal.slot < _MAX_SAVE_SLOT:
             rec_slot = int(self.journal.slot)
             rec_reason = "本轮运营槽位"
-        elif self._planned_slot is not None and 0 <= self._planned_slot < _MAX_SAVE_SLOT:
+        elif self._planned_slot is not None and min_slot <= self._planned_slot < _MAX_SAVE_SLOT:
             rec_slot = int(self._planned_slot)
             rec_reason = "本局预定槽位"
-        elif 0 <= first_empty < _MAX_SAVE_SLOT:
+        elif min_slot <= first_empty < _MAX_SAVE_SLOT:
             rec_slot = first_empty
             rec_reason = "首个空槽"
         else:
+            existing_manual = [
+                s
+                for s in slots_list
+                if s.get("exists")
+                and (self._slot_num(s) is not None)
+                and (min_slot <= int(self._slot_num(s)) < _MAX_SAVE_SLOT)  # type: ignore[arg-type]
+            ]
+            if existing_manual:
+                prefix = f"{reason}，" if reason else ""
+                say = (
+                    f"{prefix}手动槽位已满，请指定要覆盖的槽位（例如说「改存{self._slot_num(existing_manual[0])}号槽」），"
+                    "为防误覆盖我不会自动选槽。"
+                )
+                opts_full: List[Dict[str, Any]] = [
+                    {
+                        "index": 0,
+                        "branch_type": 0,
+                        "kind": "save_confirm",
+                        "op": "cancel",
+                        "slot": None,
+                        "label": "暂不存档",
+                        "recommended": False,
+                    }
+                ]
+                post_res_full = self.service.post_hud_message(
+                    text=say,
+                    kind="fork",
+                    title="手动槽位已满",
+                    fork_options=opts_full,
+                    wait_for_speech="finished",
+                )
+                self.pending_save_confirm = {
+                    "mode": "save",
+                    "seq": save_seq,
+                    "save_seq": save_seq,
+                    "options": opts_full,
+                    "slots": slots_list,
+                    "first_empty_slot": -1,
+                    "current_turn": int(save_slots.get("current_turn", 0) or 0),
+                    "reason": reason,
+                }
+                self._log("槽位已满", llm_ms=0, decision="first_empty=-1", say=say, status="等待指定覆盖槽")
+                return {
+                    "ok": True,
+                    "waiting": True,
+                    "slots_full": True,
+                    "options": opts_full,
+                    "say": say,
+                    "post_result": post_res_full,
+                }
             say = "没有检测到可用的空闲存档槽位，为防误覆盖请先在游戏里清理槽位或明确告知覆盖几号槽。"
             self.service.post_hud_message(text=say, kind="alert", title="无可用空槽", wait_for_speech="none")
             self._log("存档受限", llm_ms=0, decision="no_valid_slot", say=say, status="已拒绝")
@@ -967,7 +1290,7 @@ class CompanionRunner:
             }
         ]
         next_idx = 1
-        if first_empty != rec_slot and 0 <= first_empty < _MAX_SAVE_SLOT:
+        if first_empty != rec_slot and min_slot <= first_empty < _MAX_SAVE_SLOT:
             empty_status = self._format_slot_status(first_empty, slots_list)
             opts.append(
                 {
@@ -1178,6 +1501,76 @@ class CompanionRunner:
             "say": say,
         }
 
+    def _reprompt_load_override(
+        self,
+        *,
+        pending: Dict[str, Any],
+        target_slot: int,
+    ) -> Dict[str, Any]:
+        """Require explicit second confirmation before loading an unoffered slot (and verify it exists)."""
+        slots_list = list(pending.get("slots") or [])
+        entry = self._find_slot_entry(target_slot, slots_list)
+        if not entry or not entry.get("exists"):
+            say = f"未检测到 {target_slot} 号槽的存档，无法读取，请重新指定有效存档槽位。"
+            self.service.post_hud_message(
+                text=say,
+                kind="alert",
+                title="目标槽位为空",
+                wait_for_speech="none",
+            )
+            self._log("读档拒绝", llm_ms=0, decision=f"load empty slot={target_slot}", say=say, status="槽位为空")
+            return {
+                "handled": True,
+                "intent": "save_confirm_rejected",
+                "error": "load_slot_empty",
+                "slot": target_slot,
+                "say": say,
+            }
+
+        status_desc = self._format_slot_status(target_slot, slots_list)
+        opts: List[Dict[str, Any]] = [
+            {
+                "index": 0,
+                "branch_type": 0,
+                "kind": "save_confirm",
+                "op": "load",
+                "slot": target_slot,
+                "label": f"确认读取 {target_slot} 号槽（{status_desc}）",
+                "recommended": True,
+                "reason": "你指定的临时改读槽位，请二次确认",
+            },
+            {
+                "index": 1,
+                "branch_type": 1,
+                "kind": "save_confirm",
+                "op": "cancel",
+                "slot": None,
+                "label": "取消读档",
+                "recommended": False,
+            },
+        ]
+        say = f"准备改读 {target_slot} 号槽（{status_desc}），确定要读取这个存档吗？"
+        self.service.post_hud_message(
+            text=say,
+            kind="fork",
+            title="改槽读档二次确认",
+            fork_options=opts,
+            wait_for_speech="finished",
+        )
+        updated = dict(pending)
+        updated["options"] = opts
+        self.pending_save_confirm = updated
+        self._log("改槽读档复核", llm_ms=0, decision=f"load slot={target_slot}", say=say, status="等待二次确认")
+        return {
+            "handled": True,
+            "intent": "save_confirm_reprompt",
+            "waiting": True,
+            "op": "load",
+            "slot": target_slot,
+            "exists": True,
+            "say": say,
+        }
+
     def _execute_save_confirm(
         self,
         *,
@@ -1209,12 +1602,14 @@ class CompanionRunner:
 
         if norm_op == "new_game":
             self.pending_save_confirm = None
+            min_slot = self._min_writable_save_slot()
             resolved_empty = self._resolve_first_empty_slot(
-                {"first_empty_slot": pending.get("first_empty_slot", -1), "slots": pending.get("slots") or []}
+                {"first_empty_slot": pending.get("first_empty_slot", -1), "slots": pending.get("slots") or []},
+                min_slot=min_slot,
             )
-            if slot is not None and not isinstance(slot, bool) and 0 <= int(slot) < _MAX_SAVE_SLOT:
+            if slot is not None and not isinstance(slot, bool) and min_slot <= int(slot) < _MAX_SAVE_SLOT:
                 self._planned_slot = int(slot)
-            elif 0 <= resolved_empty < _MAX_SAVE_SLOT:
+            elif min_slot <= resolved_empty < _MAX_SAVE_SLOT:
                 self._planned_slot = resolved_empty
             else:
                 self._planned_slot = None
@@ -1226,7 +1621,7 @@ class CompanionRunner:
             say = (
                 f"好嘞，开新档出发！之后默认先推荐存到 {self._planned_slot} 号槽。"
                 if self._planned_slot is not None
-                else "好嘞，开新档出发！稍后存档前再和你确认槽位。"
+                else "好嘞，开新档出发！手动槽位已满，稍后存档时再请你指定要覆盖的槽位。"
             )
             if not self.running and not self.paused:
                 self.running = True
@@ -1256,7 +1651,7 @@ class CompanionRunner:
 
         # Validate slot range for save/load (strictly 0 <= slot < 999, reject bool)
         if slot is None or isinstance(slot, bool):
-            say = "槽位编号无效，请重新选择 0 到 998 之间的有效槽位。"
+            say = "槽位编号无效，请重新选择有效槽位。"
             self.service.post_hud_message(text=say, kind="alert", title="槽位无效", wait_for_speech="none")
             return {"handled": True, "intent": "save_confirm_rejected", "error": "Invalid slot."}
         try:
@@ -1269,9 +1664,20 @@ class CompanionRunner:
             return {"handled": True, "intent": "save_confirm_rejected", "error": f"Slot out of range: {target_slot}"}
 
         if norm_op == "load":
+            offered_load_slots = {
+                int(o["slot"])
+                for o in list(pending.get("options") or [])
+                if isinstance(o, dict)
+                and str(o.get("op") or "").strip().lower() == "load"
+                and o.get("slot") is not None
+                and not isinstance(o.get("slot"), bool)
+            }
+            if target_slot not in offered_load_slots:
+                return self._reprompt_load_override(pending=pending, target_slot=target_slot)
+
             self.pending_save_confirm = None
             self.journal = CampaignJournal.load(target_slot, base_dir=self.journal_dir)
-            self._planned_slot = target_slot
+            self._planned_slot = target_slot if target_slot >= self._min_writable_save_slot() else None
             self.journal.record_decision("load_game", f"slot_{target_slot}", reason or "玩家确认读档")
             say = f"好嘞，马上读取 {target_slot} 号槽继续咱们的周目！"
             if not self.running and not self.paused:
@@ -1289,8 +1695,8 @@ class CompanionRunner:
             slots_after = world_after.get("save_slots") if isinstance(world_after.get("save_slots"), dict) else {}
             op_failed = (
                 res.get("ok") is not True
-                or res.get("last_op_ok") is False
-                or slots_after.get("last_op_ok") is False
+                or _is_op_failed(res.get("last_op_ok"))
+                or _is_op_failed(slots_after.get("last_op_ok"))
             )
             if op_failed:
                 fail_say = f"读取 {target_slot} 号槽失败了，请检查游戏画面状态后再重试。"
@@ -1324,7 +1730,25 @@ class CompanionRunner:
                 "result": res,
             }
 
-        # norm_op == "save": require second confirmation if slot was NOT among already-offered save options
+        # norm_op == "save": enforce adapter-specific minimum writable slot (e.g., RPG Maker slot >= 1)
+        min_slot = self._min_writable_save_slot()
+        if target_slot < min_slot:
+            say = (
+                "RPG Maker 手动存档从 1 号槽开始，0 号为自动存档不可覆盖，请重新指定 1 号或之后的槽位。"
+                if self._is_rpgmaker_world_adapter()
+                else f"槽位 {target_slot} 不可写入，请指定 {min_slot} 号或之后的槽位。"
+            )
+            self.service.post_hud_message(text=say, kind="alert", title="不可写槽位", wait_for_speech="none")
+            self._log("存档拒绝", llm_ms=0, decision=f"slot={target_slot} < min_slot={min_slot}", say=say, status="已拒绝")
+            return {
+                "handled": True,
+                "intent": "save_confirm_rejected",
+                "error": "slot_below_min_writable",
+                "slot": target_slot,
+                "say": say,
+            }
+
+        # Require second confirmation if slot was NOT among already-offered save options
         offered_save_slots = {
             int(o["slot"])
             for o in list(pending.get("options") or [])
@@ -1351,8 +1775,8 @@ class CompanionRunner:
         slots_after = world_after.get("save_slots") if isinstance(world_after.get("save_slots"), dict) else {}
         save_failed = (
             res.get("ok") is not True
-            or res.get("last_op_ok") is False
-            or slots_after.get("last_op_ok") is False
+            or _is_op_failed(res.get("last_op_ok"))
+            or _is_op_failed(slots_after.get("last_op_ok"))
         )
         if save_failed:
             fail_say = f"存档到 {target_slot} 号槽失败了，周目日记未改动，请确认游戏当前允许存档后重试。"
@@ -1500,25 +1924,58 @@ class CompanionRunner:
                     source_label="语音直认",
                 )
 
-        # 0.7. Dangerous dialog manual confirmation (button click or spoken match)
+        # 0.7. Dialog manual/confirm choice (cancel guard + button click or spoken match)
         if self.pending_dialog_confirm is not None:
+            dlg_seq = int(self.pending_dialog_confirm.get("seq", 0) or 0)
             dlg_opts: List[Dict[str, Any]] = list(self.pending_dialog_confirm.get("options") or [])
+            req_op_dlg = str(msg.get("op") or "").strip().lower()
+            req_bt_dlg = msg.get("branch_type")
+            norm_cancel_text = text.strip(_TAIL_STRIP_CHARS)
+            is_cancel_click = req_op_dlg == "cancel" or (
+                kind == "fork_choice"
+                and req_bt_dlg is not None
+                and not isinstance(req_bt_dlg, bool)
+                and int(req_bt_dlg) < 0
+            )
+            is_cancel_speech = bool(norm_cancel_text) and any(
+                p in norm_cancel_text for p in _DIALOG_CANCEL_PHRASES
+            )
+            if is_cancel_click or is_cancel_speech:
+                self.pending_dialog_confirm = None
+                self._dismissed_dialog_seq = dlg_seq
+                say_cancel = "好的，那这个选项留给你自己在游戏里点！"
+                self.service.post_hud_message(
+                    text=say_cancel,
+                    kind="status",
+                    title="交由玩家手点",
+                    fork_options=[],
+                    wait_for_speech="none",
+                )
+                self._log("剧情取消", llm_ms=0, decision=f"cancel seq={dlg_seq}", say=say_cancel, status="玩家手点")
+                return {"handled": True, "intent": "dialog_confirm_cancelled", "seq": dlg_seq}
+
+            selectable_dlg_opts = [
+                o for o in dlg_opts if str(o.get("op") or "").strip().lower() != "cancel" and int(o.get("index", 0)) >= 0
+            ]
             chosen_dlg: Optional[Dict[str, Any]] = None
             if kind == "fork_choice":
-                req_bt = msg.get("branch_type")
-                if req_bt is not None and not isinstance(req_bt, bool):
+                if req_bt_dlg is not None and not isinstance(req_bt_dlg, bool):
                     chosen_dlg = next(
-                        (o for o in dlg_opts if int(o.get("branch_type", -1)) == int(req_bt)),
+                        (o for o in selectable_dlg_opts if int(o.get("branch_type", -1)) == int(req_bt_dlg)),
                         None,
                     )
             if chosen_dlg is None:
-                chosen_dlg = match_spoken_fork_choice(text, dlg_opts)
+                chosen_dlg = match_spoken_fork_choice(text, selectable_dlg_opts)
             if chosen_dlg is not None:
-                dlg_seq = int(self.pending_dialog_confirm.get("seq", 0) or 0)
+                is_dangerous = bool(self.pending_dialog_confirm.get("dangerous", True))
                 opt_idx = int(chosen_dlg.get("index", chosen_dlg.get("branch_type", 0)))
-                lbl = str(chosen_dlg.get("label") or f"选项{opt_idx}")
+                lbl = str(chosen_dlg.get("label") or f"选项{opt_idx}").replace(" (推荐)", "").strip()
                 self.pending_dialog_confirm = None
-                say = f"好嘞，高危弹窗按你说的选「{lbl}」！"
+                say = (
+                    f"好嘞，高危弹窗按你说的选「{lbl}」！"
+                    if is_dangerous
+                    else f"好嘞，按你说的选「{lbl}」！"
+                )
                 res = self.service.advance_world(
                     action="dialog_choice",
                     seq=dlg_seq,
@@ -1526,9 +1983,19 @@ class CompanionRunner:
                     say=say,
                     wait_for_speech="finished",
                 )
-                self.journal.record_decision("dialog_choice", lbl, "高危弹窗玩家确认")
+                self.journal.record_decision(
+                    "dialog_choice",
+                    lbl,
+                    "高危弹窗玩家确认" if is_dangerous else "剧情选项玩家确认",
+                )
                 self._save_journal_if_bound()
-                self._log("高危确认", llm_ms=0, decision=f"option_index={opt_idx}({lbl})", say=say, status=f"ok={res.get('ok')}")
+                self._log(
+                    "高危确认" if is_dangerous else "剧情确认",
+                    llm_ms=0,
+                    decision=f"option_index={opt_idx}({lbl})",
+                    say=say,
+                    status=f"ok={res.get('ok')}",
+                )
                 self._drain_world_feedback(res)
                 return {"handled": True, "intent": "dialog_confirm", "option_index": opt_idx, "result": res}
 
@@ -1556,10 +2023,20 @@ class CompanionRunner:
 
         # 1.5. Zero-latency explicit save / load voice requests
         sl_req = self._match_save_or_load_request(text)
-        if sl_req == "request_save":
-            detail = self.request_save_confirmation(reason="收到你的存档要求")
-            return {"handled": True, "intent": "request_save", "detail": detail}
-        if sl_req == "request_load":
+        if sl_req in ("request_save", "request_load"):
+            if self._effective_save_load_policy() == "disabled":
+                say = "当前模式已关闭自动存取档，请直接在游戏内手动操作，或开启确认存档策略。"
+                self.service.post_hud_message(
+                    text=say,
+                    kind="alert",
+                    title="存取档已禁用",
+                    wait_for_speech="none",
+                )
+                self._log("存取档禁用", llm_ms=0, decision=sl_req, say=say, status="disabled")
+                return {"handled": True, "intent": sl_req, "detail": {"ok": False, "reason": "save_load_disabled"}}
+            if sl_req == "request_save":
+                detail = self.request_save_confirmation(reason="收到你的存档要求")
+                return {"handled": True, "intent": "request_save", "detail": detail}
             detail = self.request_load_confirmation(reason="收到你的读档要求")
             return {"handled": True, "intent": "request_load", "detail": detail}
 
@@ -1688,7 +2165,7 @@ class CompanionRunner:
         if intent == "directive":
             saved = directive or raw_text
             self.pending_directive = saved
-            if self.autonomous:
+            if self.autonomous or self.policy.allow_map_explore:
                 self.journal.update_progress(next_goal=saved)
                 self.journal.record_decision("goal", saved, "玩家语音下达目标")
                 self._save_journal_if_bound()
@@ -1723,7 +2200,12 @@ class CompanionRunner:
 
     # ---- 2. Battle Turn Planning ----
 
-    def _build_compact_battle_payload(self, state: Dict[str, Any]) -> Dict[str, Any]:
+    def _build_compact_battle_payload(
+        self,
+        state: Dict[str, Any],
+        *,
+        supports_turn_plan: bool = True,
+    ) -> Dict[str, Any]:
         resources = state.get("resources") if isinstance(state.get("resources"), dict) else {}
         compact_res: Dict[str, Any] = {}
         for key in ("AP", "max_AP", "combo"):
@@ -1759,16 +2241,24 @@ class CompanionRunner:
         for al in state.get("allies") or []:
             if not isinstance(al, dict):
                 continue
+            extra = al.get("extra") if isinstance(al.get("extra"), dict) else {}
             item = {
                 "name": al.get("name"),
                 "hp": al.get("hp"),
                 "max_hp": al.get("max_hp"),
             }
+            if al.get("id"):
+                item["id"] = al["id"]
+            if "is_active" in al or "is_active" in extra:
+                item["is_active"] = bool(al["is_active"] if "is_active" in al else extra.get("is_active"))
+            for rk in ("mp", "max_mp", "tp", "max_tp"):
+                val = al.get(rk) if rk in al else extra.get(rk)
+                if val is not None:
+                    item[rk] = val
             if al.get("shield"):
                 item["shield"] = al["shield"]
             if al.get("buffs"):
                 item["buffs"] = al["buffs"]
-            extra = al.get("extra") if isinstance(al.get("extra"), dict) else {}
             if extra.get("party_bonuses"):
                 item["party_bonuses"] = extra["party_bonuses"]
             compact_allies.append(item)
@@ -1786,6 +2276,8 @@ class CompanionRunner:
                 "name": act.get("name"),
                 "cost_ap": int(cost.get("AP", 0) or 0),
             }
+            if cost:
+                sk["cost"] = dict(cost)
             if act.get("category"):
                 sk["category"] = act["category"]
             if rem is not None:
@@ -1800,12 +2292,14 @@ class CompanionRunner:
         payload: Dict[str, Any] = {
             "turn": int(state.get("turn", 1) or 1),
             "is_boss": bool(state.get("is_boss_battle", False)),
-            "max_steps": int(self.config.engine.max_plan_steps),
+            "max_steps": int(self.config.engine.max_plan_steps) if supports_turn_plan else 1,
             "resources": compact_res,
             "enemies": compact_enemies,
             "allies": compact_allies,
             "usable_skills": usable_skills,
         }
+        if not supports_turn_plan:
+            payload["supports_turn_plan"] = False
         extra_ctx = str(state.get("extra_context") or "").strip()
         if extra_ctx:
             payload["party_notes"] = extra_ctx[:220]
@@ -1844,15 +2338,31 @@ class CompanionRunner:
             self._active_battle["max_hp"] = max(int(self._active_battle.get("max_hp", 1)), max_hp)
             self._active_battle["turns"] = max(int(self._active_battle.get("turns", 1)), turn)
 
-    def plan_battle_turn(self, battle_state: Dict[str, Any]) -> Dict[str, Any]:
-        """Plan and execute a single battle turn with hard AP/skill safety validation."""
+    def plan_battle_turn(
+        self,
+        battle_state: Dict[str, Any],
+        *,
+        supports_turn_plan: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Plan and execute a battle turn (or single actor action when supports_turn_plan=False)."""
         self._update_battle_tracker(battle_state)
-        compact = self._build_compact_battle_payload(battle_state)
+        if supports_turn_plan is None:
+            adapter = getattr(self.service, "_adapter", None)
+            stp_fn = getattr(adapter, "supports_turn_plan", None) if adapter is not None else None
+            supports_turn_plan = bool(stp_fn()) if callable(stp_fn) else True
+        else:
+            supports_turn_plan = bool(supports_turn_plan)
+
+        compact = self._build_compact_battle_payload(
+            battle_state,
+            supports_turn_plan=supports_turn_plan,
+        )
         is_boss = bool(compact["is_boss"])
         chosen_model = self.llm.smart_model if is_boss else self.llm.fast_model
+        sys_prompt = _BATTLE_SYSTEM_PROMPT if supports_turn_plan else _SINGLE_STEP_BATTLE_SYSTEM_PROMPT
 
         messages = [
-            {"role": "system", "content": _BATTLE_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": json.dumps(compact, ensure_ascii=False, separators=(",", ":"))},
         ]
 
@@ -1866,15 +2376,22 @@ class CompanionRunner:
                 model=chosen_model,
                 max_tokens=220,
             )
-            raw_steps = parsed.get("steps") or []
+            if parsed.get("steps") is not None:
+                raw_steps = parsed.get("steps") or []
+            elif parsed.get("action_id"):
+                raw_steps = [{"action_id": parsed.get("action_id"), "target_id": parsed.get("target_id")}]
+            else:
+                raw_steps = []
             say = str(parsed.get("say") or "").strip()
         except Exception as err:
             llm_error = f"{type(err).__name__}: {err}"
 
+        step_cap = int(self.config.engine.max_plan_steps) if supports_turn_plan else 1
         steps, used_fallback = sanitize_battle_steps(
             raw_steps,
             battle_state,
-            max_plan_steps=self.config.engine.max_plan_steps,
+            max_plan_steps=step_cap,
+            allow_append_end_turn=supports_turn_plan,
         )
 
         if not steps:
@@ -2033,13 +2550,71 @@ class CompanionRunner:
             "result": res,
         }
 
+    def _auto_save_dedicated_slot(
+        self,
+        *,
+        world: Optional[Dict[str, Any]] = None,
+        reason: str = "",
+    ) -> Dict[str, Any]:
+        """Auto-save ONLY to the explicitly configured dedicated slot; downgrade to confirm if invalid."""
+        if self._effective_save_load_policy() != "auto_dedicated_slot":
+            return self.request_save_confirmation(world=world, reason=reason)
+
+        target_slot = int(self.policy.dedicated_save_slot)  # type: ignore[arg-type]
+        save_slots = self._resolve_save_slots(world, need_key="can_save", allow_refresh=True)
+        if not save_slots or save_slots.get("can_save") is not True:
+            return {"ok": False, "reason": "cannot_save"}
+
+        save_seq = int(save_slots.get("seq", 0) or 0)
+        cur_turn = int(save_slots.get("current_turn", 0) or 0)
+        prefix = f"{reason}，" if reason else ""
+        say = f"{prefix}已自动为你存档到专属 {target_slot} 号槽！"
+        res = self.service.advance_world(
+            action="save_game",
+            seq=save_seq,
+            slot=target_slot,
+            confirmed=True,
+            say=say,
+            wait_for_speech="finished",
+            wait_seconds=1.0,
+        )
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        slots_after = world_after.get("save_slots") if isinstance(world_after.get("save_slots"), dict) else {}
+        save_failed = (
+            res.get("ok") is not True
+            or _is_op_failed(res.get("last_op_ok"))
+            or _is_op_failed(slots_after.get("last_op_ok"))
+        )
+        if save_failed:
+            self._log("专属存档失败", llm_ms=0, decision=f"slot={target_slot}", say=say, status="failed")
+            return {"ok": False, "slot": target_slot, "error": "save_failed", "result": res}
+
+        self.journal.slot = target_slot
+        self._planned_slot = target_slot
+        saved_turn = cur_turn if cur_turn > 0 else int(self.journal.current_turn or 0)
+        if saved_turn > 0:
+            self.journal.update_progress(turn=saved_turn)
+            self.journal.mark_saved_turn(saved_turn)
+        self.journal.record_decision("save_game", f"slot_{target_slot}", reason or "专属槽位自动存档")
+        self.journal.save(slot=target_slot)
+        self._log("专属存档", llm_ms=0, decision=f"auto slot={target_slot}", say=say, status="ok")
+        self._drain_world_feedback(res)
+        return {"ok": True, "auto_saved": True, "slot": target_slot, "say": say, "result": res}
+
     def handle_dialog_choice(self, world: Dict[str, Any]) -> Dict[str, Any]:
-        """Autonomously resolve story dialogs, escalating dangerous yes_no prompts to player confirmation."""
+        """Handle story dialogs according to `self.policy.story_choices` (manual / confirm / auto)."""
+        choice_policy = self.policy.story_choices
+        if choice_policy == "manual":
+            return {"ok": True, "waiting": True, "policy": "manual"}
+
         ds = world.get("dialog") if isinstance(world.get("dialog"), dict) else {}
         options = [o for o in (ds.get("options") or []) if isinstance(o, dict)]
         seq = int(ds.get("seq", 0) or 0)
         if not options:
             return {"ok": False, "error": "no_dialog_options"}
+
+        if self._dismissed_dialog_seq is not None and self._dismissed_dialog_seq == seq:
+            return {"ok": True, "waiting": True, "cancelled_by_user": True, "seq": seq}
 
         dlg_kind = str(ds.get("kind") or "dialog").strip().lower()
         caption = str(ds.get("caption") or "").strip()
@@ -2052,7 +2627,117 @@ class CompanionRunner:
             for i, o in enumerate(options)
         ]
 
-        # Dangerous yes_no dialog guard: escalate to player confirmation instead of auto-clicking Yes
+        # Confirm mode: advise via LLM, preserve original game option order, and include cancel path
+        if choice_policy == "confirm":
+            if (
+                self.pending_dialog_confirm is not None
+                and int(self.pending_dialog_confirm.get("seq", -1)) == seq
+            ):
+                return {"ok": True, "waiting": True, "policy": "confirm", "seq": seq}
+
+            ctx_c: Dict[str, Any] = {
+                "kind": dlg_kind,
+                "journal": self.journal.to_prompt_summary(max_chars=360),
+                "options": compact_opts,
+            }
+            if caption:
+                ctx_c["caption"] = caption[:120]
+            messages_c = [
+                {"role": "system", "content": _DIALOG_CONFIRM_SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(ctx_c, ensure_ascii=False, separators=(",", ":"))},
+            ]
+            llm_ms_c = 0
+            raw_idx_c: Optional[int] = None
+            reason_c = ""
+            say_c = ""
+            try:
+                parsed_c, llm_ms_c = self.llm.chat_json(
+                    messages_c,
+                    model=self.llm.fast_model,
+                    max_tokens=160,
+                )
+                if parsed_c.get("option_index") is not None:
+                    raw_idx_c = int(parsed_c["option_index"])
+                elif parsed_c.get("recommended_index") is not None:
+                    raw_idx_c = int(parsed_c["recommended_index"])
+                reason_c = str(parsed_c.get("reason") or "").strip()[:24]
+                say_c = str(parsed_c.get("say") or "").strip()
+            except Exception:
+                pass
+
+            rec_pos_c = 0
+            if raw_idx_c is not None:
+                m_pos = next((i for i, o in enumerate(compact_opts) if int(o["index"]) == raw_idx_c), None)
+                if m_pos is not None:
+                    rec_pos_c = m_pos
+                elif 0 <= raw_idx_c < len(compact_opts):
+                    rec_pos_c = raw_idx_c
+
+            rec_opt_c = compact_opts[rec_pos_c]
+            if not reason_c:
+                reason_c = "更贴合当前剧情推进"
+            if not say_c:
+                say_c = f"这里有剧情选项，我建议选第{rec_pos_c + 1}项「{rec_opt_c['label']}」，{reason_c}，听我的吗？也可以说取消自己点。"
+
+            # Keep original game option order so spoken "选1/选2" always matches on-screen order
+            hud_opts_c: List[Dict[str, Any]] = []
+            for i, o in enumerate(compact_opts):
+                is_rec = i == rec_pos_c
+                entry: Dict[str, Any] = {
+                    "index": o["index"],
+                    "branch_type": o["index"],
+                    "label": f"{o['label']} (推荐)" if is_rec else o["label"],
+                    "kind": "dialog_confirm",
+                    "recommended": is_rec,
+                }
+                if is_rec:
+                    entry["reason"] = reason_c
+                hud_opts_c.append(entry)
+            hud_opts_c.append(
+                {
+                    "index": -1,
+                    "branch_type": -1,
+                    "label": "先不选（我自己点）",
+                    "kind": "dialog_confirm",
+                    "op": "cancel",
+                    "recommended": False,
+                }
+            )
+
+            post_res_c = self.service.post_hud_message(
+                text=say_c,
+                kind="fork",
+                title="剧情选项确认",
+                fork_options=hud_opts_c,
+                wait_for_speech="finished",
+            )
+            self.pending_dialog_confirm = {
+                "seq": seq,
+                "kind": dlg_kind,
+                "caption": caption,
+                "dangerous": False,
+                "options": hud_opts_c,
+            }
+            self._log(
+                "剧情建议",
+                llm_ms=llm_ms_c,
+                decision=f"推荐 option_index={rec_opt_c['index']}({rec_opt_c['label']}) | {reason_c}",
+                say=say_c,
+                status="等待玩家确认",
+            )
+            return {
+                "ok": True,
+                "waiting": True,
+                "policy": "confirm",
+                "seq": seq,
+                "recommended": hud_opts_c[rec_pos_c],
+                "options": hud_opts_c,
+                "say": say_c,
+                "llm_ms": llm_ms_c,
+                "post_result": post_res_c,
+            }
+
+        # Auto mode: dangerous yes_no dialog guard still escalates to player confirmation
         if dlg_kind == "yes_no" and any(kw in caption for kw in _DANGEROUS_DIALOG_KEYWORDS):
             if (
                 self.pending_dialog_confirm is not None
@@ -2082,6 +2767,7 @@ class CompanionRunner:
                 "seq": seq,
                 "kind": dlg_kind,
                 "caption": caption,
+                "dangerous": True,
                 "options": hud_opts,
             }
             self._log(
@@ -2173,9 +2859,57 @@ class CompanionRunner:
         }
 
     def handle_title_screen(self, world: Dict[str, Any]) -> Dict[str, Any]:
-        """Never silently start/load on title screen: always propose slot action and await confirmation."""
+        """Handle title screen according to `save_load_policy` (disabled / confirm / auto_dedicated_slot)."""
+        sl_policy = self._effective_save_load_policy()
+        if sl_policy == "disabled":
+            return {"ok": True, "waiting": True, "policy": "disabled"}
+
         ts = world.get("title") if isinstance(world.get("title"), dict) else {}
         title_seq = int(ts.get("seq", 0) or 0)
+
+        # Auto dedicated slot mode: strictly operates ONLY on the configured dedicated slot
+        if sl_policy == "auto_dedicated_slot":
+            ded_slot = int(self.policy.dedicated_save_slot)  # type: ignore[arg-type]
+            save_slots = self._resolve_save_slots(world, allow_refresh=True) or {}
+            slots_list = [s for s in (save_slots.get("slots") or []) if isinstance(s, dict)]
+            save_seq = int(save_slots.get("seq", 0) or 0)
+            entry = self._find_slot_entry(ded_slot, slots_list)
+            if entry and entry.get("exists") and save_slots.get("can_load") is True:
+                self.journal = CampaignJournal.load(ded_slot, base_dir=self.journal_dir)
+                self._planned_slot = ded_slot
+                say = f"检测到专属 {ded_slot} 号存档，自动读档继续冒险！"
+                res = self.service.advance_world(
+                    action="load_game",
+                    seq=save_seq,
+                    slot=ded_slot,
+                    confirmed=True,
+                    say=say,
+                    wait_for_speech="finished",
+                    wait_seconds=1.5,
+                )
+                self._turn_save_prompted.clear()
+                self._last_save_prompt_key = None
+                self._log("标题自读", llm_ms=0, decision=f"load dedicated slot={ded_slot}", say=say, status=f"ok={res.get('ok')}")
+                self._drain_world_feedback(res)
+                return {"ok": bool(res.get("ok")), "op": "load", "slot": ded_slot, "auto": True, "result": res}
+
+            self._planned_slot = ded_slot
+            self.journal = CampaignJournal(slot=None, base_dir=self.journal_dir)
+            self._turn_save_prompted.clear()
+            self._last_save_prompt_key = None
+            say = f"专属 {ded_slot} 号槽目前为空，自动开新档出发！"
+            res = self.service.advance_world(
+                action="title_action",
+                seq=title_seq,
+                title_action="new_game",
+                say=say,
+                wait_for_speech="finished",
+                wait_seconds=1.5,
+            )
+            self._log("标题自开", llm_ms=0, decision=f"new_game dedicated slot={ded_slot}", say=say, status=f"ok={res.get('ok')}")
+            self._drain_world_feedback(res)
+            return {"ok": bool(res.get("ok")), "op": "new_game", "slot": ded_slot, "auto": True, "result": res}
+
         if (
             self.pending_save_confirm is not None
             and self.pending_save_confirm.get("mode") == "title"
@@ -2183,10 +2917,11 @@ class CompanionRunner:
         ):
             return {"ok": True, "waiting": True, "seq": title_seq}
 
+        min_slot = self._min_writable_save_slot()
         save_slots = self._resolve_save_slots(world, allow_refresh=True) or {}
         slots_list = [s for s in (save_slots.get("slots") or []) if isinstance(s, dict)]
         save_seq = int(save_slots.get("seq", 0) or 0)
-        first_empty = self._resolve_first_empty_slot(save_slots)
+        first_empty = self._resolve_first_empty_slot(save_slots, min_slot=min_slot)
 
         slot_map: Dict[int, Dict[str, Any]] = {}
         for s in slots_list:
@@ -2201,11 +2936,11 @@ class CompanionRunner:
             if info and info.get("exists"):
                 resumable_slot = int(latest_j.slot)
 
-        new_game_slot: Optional[int] = first_empty if 0 <= first_empty < _MAX_SAVE_SLOT else None
+        new_game_slot: Optional[int] = first_empty if min_slot <= first_empty < _MAX_SAVE_SLOT else None
         new_game_label = (
             f"从头开新档（拟用 {new_game_slot} 号空槽）"
             if new_game_slot is not None
-            else "从头开新档（存档时再确认槽位）"
+            else "从头开新档（手动槽位已满，存档时请指定覆盖槽位）"
         )
 
         opts: List[Dict[str, Any]] = []
@@ -2457,7 +3192,7 @@ class CompanionRunner:
 
     def handle_strategy_select(self, world: Dict[str, Any]) -> Dict[str, Any]:
         """Use smart_model to plan grand-strategy preparation, mission, or basecamp selection."""
-        if not self.autonomous:
+        if not self.policy.allow_strategy_select:
             return {"ok": True, "waiting": True, "autonomous": False}
 
         strat = world.get("strategy") if isinstance(world.get("strategy"), dict) else {}
@@ -2475,10 +3210,12 @@ class CompanionRunner:
             countries=countries,
         )
 
-        # New-turn save confirmation reminder (strictly requires explicit player confirmation; once per turn)
+        # New-turn save confirmation / dedicated-slot save (once per turn)
+        sl_policy = self._effective_save_load_policy()
         save_slots = world.get("save_slots") if isinstance(world.get("save_slots"), dict) else None
         if (
-            self.auto_save_prompt
+            self.policy.prompt_save_on_turn_change
+            and sl_policy != "disabled"
             and turn >= 2
             and turn > int(self.journal.last_saved_turn or 0)
             and turn not in self._turn_save_prompted
@@ -2487,22 +3224,25 @@ class CompanionRunner:
             and save_slots.get("can_save") is True
         ):
             self._turn_save_prompted.add(turn)
-            save_detail = self.request_save_confirmation(
-                world=world,
-                reason=f"进入第{turn}回合大战略阶段",
-            )
-            if save_detail.get("ok") and save_detail.get("waiting"):
-                if self.pending_save_confirm is not None:
-                    prev_turn = int(self.pending_save_confirm.get("current_turn", 0) or 0)
-                    if turn > prev_turn:
-                        self.pending_save_confirm["current_turn"] = turn
-                return {
-                    "ok": True,
-                    "waiting": True,
-                    "save_prompted": True,
-                    "turn": turn,
-                    "detail": save_detail,
-                }
+            if sl_policy == "auto_dedicated_slot":
+                self._auto_save_dedicated_slot(world=world, reason=f"进入第{turn}回合大战略阶段")
+            else:
+                save_detail = self.request_save_confirmation(
+                    world=world,
+                    reason=f"进入第{turn}回合大战略阶段",
+                )
+                if save_detail.get("ok") and save_detail.get("waiting"):
+                    if self.pending_save_confirm is not None:
+                        prev_turn = int(self.pending_save_confirm.get("current_turn", 0) or 0)
+                        if turn > prev_turn:
+                            self.pending_save_confirm["current_turn"] = turn
+                    return {
+                        "ok": True,
+                        "waiting": True,
+                        "save_prompted": True,
+                        "turn": turn,
+                        "detail": save_detail,
+                    }
 
         selectable_quests = [q for q in all_quests if bool(q.get("selectable"))]
         if not selectable_quests:
@@ -2599,13 +3339,14 @@ class CompanionRunner:
             else:
                 say = f"第{turn}回合优先执行「{chosen['name']}」，争取把战局主动权抓在手里！"
 
+        want_skip_summary = self.policy.story_advance in ("skip_read_only", "auto_all")
         res = self.service.advance_world(
             action="select_quest",
             seq=seq,
             quest_index=int(chosen["index"]),
             quest_id=int(chosen["quest_id"]),
             auto_result=True,
-            auto_skip_summary=True,
+            auto_skip_summary=want_skip_summary,
             say=say,
             wait_for_speech="finished",
             wait_seconds=4.0,
@@ -2656,7 +3397,7 @@ class CompanionRunner:
 
     def handle_food_ticket(self, world: Dict[str, Any]) -> Dict[str, Any]:
         """Use smart_model to spend food tickets on high-value cards, or finish immediately when empty."""
-        if not self.autonomous:
+        if not self.policy.allow_growth_and_camp:
             return {"ok": True, "waiting": True, "autonomous": False}
 
         fd = world.get("food") if isinstance(world.get("food"), dict) else {}
@@ -2687,6 +3428,7 @@ class CompanionRunner:
         affordable_cards = [c for c in selectable_cards if c["cost"] <= food_ticket]
 
         # Fast path: no tickets or no selectable/affordable cards -> finish directly without wasting an LLM call
+        want_skip_summary = self.policy.story_advance in ("skip_read_only", "auto_all")
         if food_ticket <= 0 or not selectable_cards or not affordable_cards:
             say = (
                 "食券已经用完啦，结束强化继续推进！"
@@ -2699,7 +3441,7 @@ class CompanionRunner:
                 food_op="finish",
                 card_index=-1,
                 auto_result=True,
-                auto_skip_summary=True,
+                auto_skip_summary=want_skip_summary,
                 say=say,
                 wait_for_speech="finished",
                 wait_seconds=3.0,
@@ -2798,7 +3540,7 @@ class CompanionRunner:
             food_op=final_op,
             card_index=final_card_idx,
             auto_result=True,
-            auto_skip_summary=True,
+            auto_skip_summary=want_skip_summary,
             say=say,
             wait_for_speech="finished",
             wait_seconds=3.0,
@@ -2835,6 +3577,245 @@ class CompanionRunner:
             "used_llm": True,
             "used_fallback": used_fallback,
             "model": self.llm.smart_model,
+            "llm_ms": llm_ms,
+            "result": res,
+        }
+
+    # ---- 3a. RPG Maker Overworld / Map Exploration ----
+
+    def handle_map_explore(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        """Autonomously explore RPG Maker maps (interact_event / move_to / recover_heal)."""
+        if not self.policy.allow_map_explore:
+            return {"ok": True, "waiting": True, "policy": "disabled"}
+
+        me = world.get("map_explore") if isinstance(world.get("map_explore"), dict) else {}
+        seq = int(me.get("seq", 0) or 0)
+        map_id = int(me.get("map_id", 0) or 0)
+        map_name = str(me.get("map_name") or f"地图#{map_id}")
+        player_x = int(me.get("player_x", 0) or 0)
+        player_y = int(me.get("player_y", 0) or 0)
+        gold = int(me.get("gold", 0) or 0)
+        needs_heal = bool(me.get("needs_heal", False))
+        can_heal = bool(me.get("can_heal_out_of_battle", False))
+
+        raw_events = [e for e in (me.get("events") or []) if isinstance(e, dict)]
+        raw_exits = [e for e in (me.get("exits") or []) if isinstance(e, dict)]
+
+        reachable_events: List[Dict[str, Any]] = []
+        reachable_exits: List[Dict[str, Any]] = []
+        reachable_by_id: Dict[int, Dict[str, Any]] = {}
+
+        for ev in raw_events:
+            if not bool(ev.get("reachable", False)):
+                continue
+            eid = int(ev.get("event_id", 0) or 0)
+            if eid <= 0:
+                continue
+            item = {
+                "event_id": eid,
+                "name": str(ev.get("name") or f"事件#{eid}")[:40],
+                "x": int(ev.get("x", 0) or 0),
+                "y": int(ev.get("y", 0) or 0),
+                "distance": int(ev.get("distance", 0) or 0),
+                "trigger": int(ev.get("trigger", 0) or 0),
+                "tags": [str(t)[:20] for t in (ev.get("tags") or [])[:6]],
+                "visited": bool(ev.get("visited", False)),
+            }
+            reachable_events.append(item)
+            reachable_by_id[eid] = item
+
+        for ex in raw_exits:
+            if not bool(ex.get("reachable", False)):
+                continue
+            eid = int(ex.get("event_id", 0) or 0)
+            if eid <= 0:
+                continue
+            item = {
+                "event_id": eid,
+                "name": str(ex.get("name") or f"出口#{eid}")[:40],
+                "x": int(ex.get("x", 0) or 0),
+                "y": int(ex.get("y", 0) or 0),
+                "distance": int(ex.get("distance", 0) or 0),
+                "target_map_id": int(ex.get("target_map_id", 0) or 0),
+                "visited": bool(ex.get("visited", False)),
+            }
+            reachable_exits.append(item)
+            reachable_by_id.setdefault(eid, item)
+
+        if not reachable_events and not reachable_exits and not (needs_heal and can_heal):
+            return {
+                "ok": False,
+                "waiting": True,
+                "error": "no_reachable_target",
+                "map_id": map_id,
+                "map_name": map_name,
+            }
+
+        compact_party = [p for p in (me.get("party") or [])[:6] if isinstance(p, dict)]
+        recent_dialog = [str(line)[:80] for line in (me.get("recent_dialog") or [])[-5:]]
+
+        ctx: Dict[str, Any] = {
+            "map_id": map_id,
+            "map_name": map_name,
+            "player_x": player_x,
+            "player_y": player_y,
+            "gold": gold,
+            "needs_heal": needs_heal,
+            "can_heal_out_of_battle": can_heal,
+            "party": compact_party,
+            "recent_dialog": recent_dialog,
+            "events": reachable_events[:16],
+            "exits": reachable_exits[:12],
+            "journal_summary": self.journal.to_prompt_summary(max_chars=360),
+        }
+        if self.pending_directive:
+            ctx["pending_directive"] = self.pending_directive
+
+        is_new_map = self._last_explored_map_id != map_id
+        chosen_model = self.llm.smart_model if (is_new_map or self.pending_directive) else self.llm.fast_model
+
+        messages = [
+            {"role": "system", "content": _MAP_EXPLORE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        raw_action = ""
+        raw_event_id: Any = 0
+        raw_x: Any = -1
+        raw_y: Any = -1
+        next_goal = ""
+        say = ""
+        used_fallback = False
+
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=chosen_model,
+                max_tokens=200,
+            )
+            raw_action = str(parsed.get("explore_action") or "").strip()
+            raw_event_id = parsed.get("event_id", 0)
+            raw_x = parsed.get("x", -1)
+            raw_y = parsed.get("y", -1)
+            next_goal = str(parsed.get("next_goal") or "").strip()[:60]
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            used_fallback = True
+
+        # Strict hard validation
+        final_action: Optional[str] = None
+        final_event_id = 0
+        final_x = -1
+        final_y = -1
+
+        if not used_fallback:
+            if raw_action == "interact_event":
+                if not isinstance(raw_event_id, bool):
+                    try:
+                        cand_eid = int(raw_event_id)
+                        if cand_eid in reachable_by_id:
+                            final_action = "interact_event"
+                            final_event_id = cand_eid
+                    except (TypeError, ValueError):
+                        pass
+            elif raw_action == "recover_heal":
+                if can_heal:
+                    final_action = "recover_heal"
+            elif raw_action == "move_to":
+                if not isinstance(raw_x, bool) and not isinstance(raw_y, bool):
+                    try:
+                        cx = int(raw_x)
+                        cy = int(raw_y)
+                        if cx >= 0 and cy >= 0:
+                            final_action = "move_to"
+                            final_x = cx
+                            final_y = cy
+                    except (TypeError, ValueError):
+                        pass
+
+        # Safe fallback: heal if needed & available -> nearest unvisited event -> nearest unvisited exit -> any reachable
+        if final_action is None:
+            used_fallback = True
+            say = ""
+            if needs_heal and can_heal:
+                final_action = "recover_heal"
+            else:
+                unvisited_events = [e for e in reachable_events if not e["visited"]]
+                unvisited_exits = [e for e in reachable_exits if not e["visited"]]
+                pool = unvisited_events or unvisited_exits or reachable_events or reachable_exits
+                if not pool:
+                    return {
+                        "ok": False,
+                        "waiting": True,
+                        "error": "no_reachable_target",
+                        "map_id": map_id,
+                        "map_name": map_name,
+                    }
+                best_target = min(pool, key=lambda item: (int(item["distance"]), int(item["event_id"])))
+                final_action = "interact_event"
+                final_event_id = int(best_target["event_id"])
+
+        target_obj = reachable_by_id.get(final_event_id) if final_action == "interact_event" else None
+        if not say:
+            if final_action == "recover_heal":
+                say = "队伍血线有点低，先在战外回一口血稳住状态！"
+            elif final_action == "interact_event" and target_obj is not None:
+                say = f"先去查看「{target_obj['name']}」，推进{map_name}探索！"
+            else:
+                say = f"先移动到({final_x},{final_y})探探前方的路！"
+
+        res = self.service.advance_world(
+            action="explore_map",
+            seq=seq,
+            explore_action=final_action,
+            event_id=final_event_id,
+            x=final_x,
+            y=final_y,
+            say=say,
+            wait_for_speech="finished",
+            wait_seconds=2.5,
+        )
+
+        self._last_explored_map_id = map_id
+        if next_goal:
+            self.journal.update_progress(next_goal=next_goal)
+        if final_action == "recover_heal":
+            choice_lbl = "recover_heal"
+            dec_detail = f"map={map_name}({map_id}) recover_heal"
+        elif final_action == "interact_event":
+            tname = target_obj["name"] if target_obj else f"ev#{final_event_id}"
+            choice_lbl = f"{tname}(#{final_event_id})"
+            dec_detail = f"map={map_name}({map_id}) interact_event={final_event_id}({tname})"
+        else:
+            choice_lbl = f"move_to({final_x},{final_y})"
+            dec_detail = f"map={map_name}({map_id}) move_to=({final_x},{final_y})"
+
+        self.journal.record_decision("map_explore", choice_lbl, next_goal or map_name)
+        self._save_journal_if_bound()
+        if self.pending_directive and res.get("ok"):
+            self.pending_directive = None
+
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        fb_tag = "[兜底] " if used_fallback else ""
+        self._log(
+            "地图探索",
+            llm_ms=llm_ms,
+            decision=f"{fb_tag}{dec_detail}",
+            say=say,
+            status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')} model={chosen_model}",
+        )
+        self._drain_world_feedback(res)
+        return {
+            "ok": bool(res.get("ok")),
+            "explore_action": final_action,
+            "event_id": final_event_id,
+            "x": final_x,
+            "y": final_y,
+            "next_goal": next_goal,
+            "say": say,
+            "used_fallback": used_fallback,
+            "model": chosen_model,
             "llm_ms": llm_ms,
             "result": res,
         }
@@ -3132,10 +4113,15 @@ class CompanionRunner:
     def _advance_linear_map(self, world: Dict[str, Any]) -> Dict[str, Any]:
         ms = world.get("map") if isinstance(world.get("map"), dict) else {}
         quest_name = str(ms.get("quest_name") or "")
+        want_skip_summary = (
+            True
+            if self._legacy_companion_defaults
+            else self.policy.story_advance in ("skip_read_only", "auto_all")
+        )
         res = self.service.advance_world(
             action="fast_forward",
             auto_result=True,
-            auto_skip_summary=True,
+            auto_skip_summary=want_skip_summary,
             fast_forward_max_tiles=15,
             wait_for_speech="none",
         )
@@ -3254,6 +4240,7 @@ class CompanionRunner:
                 "save_confirm_reprompt",
                 "save_confirm_rejected",
                 "dialog_confirm",
+                "dialog_confirm_cancelled",
                 "request_save",
                 "request_load",
             ):
@@ -3291,7 +4278,16 @@ class CompanionRunner:
                 out = self.handle_user_message(msg)
                 if self.stopped:
                     return {"action": "stopped"}
-                if out.get("intent") in ("fork_choice", "save_confirm", "request_save", "request_load"):
+                if out.get("intent") in (
+                    "fork_choice",
+                    "save_confirm",
+                    "save_confirm_reprompt",
+                    "save_confirm_rejected",
+                    "dialog_confirm",
+                    "dialog_confirm_cancelled",
+                    "request_save",
+                    "request_load",
+                ):
                     return {"action": str(out["intent"]), "detail": out}
             if self.paused or not self.running:
                 return {"action": "paused" if self.paused else "idle_waiting"}
@@ -3313,11 +4309,13 @@ class CompanionRunner:
         phase = str(world.get("phase") or "idle")
         self._last_world_phase = phase
 
-        # Clear stale pending_fork / title confirm / dangerous dialog confirm if player navigated away
+        # Clear stale pending_fork / title confirm / dialog confirm if player navigated away
         if self.pending_fork is not None and phase != "quest_map_fork":
             self.pending_fork = None
         if self.pending_dialog_confirm is not None and phase != "dialog_choice":
             self.pending_dialog_confirm = None
+        if self._dismissed_dialog_seq is not None and phase != "dialog_choice":
+            self._dismissed_dialog_seq = None
         if (
             self.pending_save_confirm is not None
             and self.pending_save_confirm.get("mode") == "title"
@@ -3332,9 +4330,11 @@ class CompanionRunner:
                 finished_boss_name = str(self._active_battle.get("enemy_name") or "BOSS")
             self._maybe_post_battle_review(world)
 
-        # In autonomous mode, offer save confirmation after defeating a BOSS when save is allowed
+        # Offer save confirmation or auto-save to dedicated slot after defeating a BOSS
+        sl_policy = self._effective_save_load_policy()
         if (
-            self.autonomous
+            self.policy.prompt_save_after_boss
+            and sl_policy != "disabled"
             and finished_boss_name
             and self.pending_save_confirm is None
             and isinstance(world.get("save_slots"), dict)
@@ -3343,74 +4343,105 @@ class CompanionRunner:
             prompt_key = (int(world["save_slots"].get("current_turn", 0) or 0), finished_boss_name)
             if prompt_key != self._last_save_prompt_key:
                 self._last_save_prompt_key = prompt_key
+                if sl_policy == "auto_dedicated_slot":
+                    detail = self._auto_save_dedicated_slot(world=world, reason=f"刚拿下{finished_boss_name}")
+                    return {"action": "auto_save", "detail": detail}
                 detail = self.request_save_confirmation(world=world, reason=f"刚拿下{finished_boss_name}")
                 return {"action": "request_save", "detail": detail}
 
+        strict_battle_only = (
+            self.policy.mode == "battle_only"
+            and not self._legacy_companion_defaults
+            and not self.policy.allow_map_explore
+            and not self.policy.allow_growth_and_camp
+        )
+
         if phase == "battle":
             self._last_logged_idle_phase = ""
-            detail = self.plan_battle_turn(world.get("state") or {})
+            detail = self.plan_battle_turn(
+                world.get("state") or {},
+                supports_turn_plan=world.get("supports_turn_plan"),
+            )
             return {"action": "battle_turn", "detail": detail}
 
         if phase == "dialog_choice":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            if self.policy.story_choices != "manual":
                 detail = self.handle_dialog_choice(world)
                 return {"action": "dialog_choice", "detail": detail}
             return {"action": "dialog_choice", "detail": {"waiting": True}}
 
         if phase == "cp_select":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            if self.policy.allow_growth_and_camp:
                 detail = self.handle_cp_select(world)
                 return {"action": "cp_select", "detail": detail}
             return {"action": "cp_select", "detail": {"waiting": True}}
 
         if phase == "title":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            if sl_policy != "disabled":
                 detail = self.handle_title_screen(world)
                 return {"action": "title", "detail": detail}
             return {"action": "title", "detail": {"waiting": True}}
 
         if phase == "food_ticket":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            if self.policy.allow_growth_and_camp:
                 detail = self.handle_food_ticket(world)
                 return {"action": "food_ticket", "detail": detail}
             return {"action": "food_ticket", "detail": {"waiting": True}}
 
         if phase == "strategy_select":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            if self.policy.allow_strategy_select:
                 detail = self.handle_strategy_select(world)
                 return {"action": "strategy_select", "detail": detail}
             return {"action": "strategy_select", "detail": {"waiting": True}}
 
+        if phase == "map_explore":
+            self._last_logged_idle_phase = ""
+            if self.policy.allow_map_explore:
+                detail = self.handle_map_explore(world)
+                return {"action": "map_explore", "detail": detail}
+            return {"action": "map_explore", "detail": {"waiting": True}}
+
         if phase == "quest_map_fork":
             self._last_logged_idle_phase = ""
-            if self.autonomous:
+            fork_policy = self.policy.map_fork_policy
+            if fork_policy == "auto":
                 detail = self.choose_autonomous_map_fork(world)
                 return {"action": "map_fork", "detail": detail}
-            detail = self.advise_map_fork(world)
-            return {"action": "map_fork", "detail": detail}
+            if fork_policy == "confirm":
+                detail = self.advise_map_fork(world)
+                return {"action": "map_fork", "detail": detail}
+            return {"action": "map_fork", "detail": {"waiting": True}}
 
         if phase == "card_select":
             self._last_logged_idle_phase = ""
-            detail = self.pick_treasure_card(world)
-            return {"action": "pick_card", "detail": detail}
+            if self._legacy_companion_defaults or self.policy.allow_growth_and_camp:
+                detail = self.pick_treasure_card(world)
+                return {"action": "pick_card", "detail": detail}
+            return {"action": "card_select", "detail": {"waiting": True}}
 
         if phase == "quest_map":
             self._last_logged_idle_phase = ""
-            detail = self._advance_linear_map(world)
-            return {"action": "fast_forward", "detail": detail}
+            if self.policy.allow_map_explore:
+                detail = self._advance_linear_map(world)
+                return {"action": "fast_forward", "detail": detail}
+            return {"action": "quest_map", "detail": {"waiting": True}}
 
         if phase == "battle_info":
             self._last_logged_idle_phase = ""
+            if strict_battle_only:
+                return {"action": "battle_info", "detail": {"waiting": True}}
             detail = self._start_pre_battle(world)
             return {"action": "start_battle", "detail": detail}
 
         if phase == "battle_result":
             self._last_logged_idle_phase = ""
+            if strict_battle_only:
+                return {"action": "battle_result", "detail": {"waiting": True}}
             detail = self.service.advance_world(
                 action="set_auto_result",
                 auto_result=True,
@@ -3461,6 +4492,11 @@ class CompanionRunner:
                             "cp_select",
                             "strategy_select",
                             "food_ticket",
+                            "map_explore",
+                            "quest_map",
+                            "card_select",
+                            "battle_info",
+                            "battle_result",
                         )
                         and detail.get("waiting")
                     )
@@ -3474,6 +4510,23 @@ class CompanionRunner:
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+
+class _ExplicitBoolFlagAction(argparse.Action):
+    """Store a boolean flag while recording whether the user explicitly passed it on CLI."""
+
+    def __init__(self, option_strings: List[str], dest: str, const: bool, default: Any = None, help: Optional[str] = None) -> None:
+        super().__init__(option_strings=option_strings, dest=dest, nargs=0, const=const, default=default, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: Optional[str] = None,
+    ) -> None:
+        setattr(namespace, self.dest, bool(self.const))
+        setattr(namespace, f"_{self.dest}_explicit", True)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -3521,7 +4574,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--autonomous",
         action="store_true",
-        help="Enable autonomous campaign mode (auto-decide forks/dialogs/CP; always confirm save/load/title).",
+        help="Enable autonomous campaign mode (alias for --mode autonomous).",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("battle_only", "autonomous"),
+        default=None,
+        help="Automation mode preset: battle_only (combat only) or autonomous (full exploration/campaign).",
+    )
+    parser.add_argument(
+        "--story-advance",
+        dest="story_advance",
+        choices=("manual", "skip_read_only", "auto_all"),
+        default=None,
+        help="Fine-grained story text advance policy (overrides mode preset).",
+    )
+    parser.add_argument(
+        "--story-choices",
+        dest="story_choices",
+        choices=("manual", "confirm", "auto"),
+        default=None,
+        help="Fine-grained story/dialog choice policy (overrides mode preset).",
+    )
+    parser.add_argument(
+        "--save-policy",
+        dest="save_policy",
+        choices=("disabled", "confirm", "auto_dedicated_slot"),
+        default=None,
+        help="Fine-grained save/load & title policy (overrides mode preset).",
     )
     parser.add_argument(
         "--journal-dir",
@@ -3544,15 +4624,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auto-save-prompt",
         dest="auto_save_prompt",
-        action="store_true",
+        action=_ExplicitBoolFlagAction,
+        const=True,
         default=True,
-        help="Prompt for player save confirmation upon entering a new strategy turn >= 2 (default: enabled).",
+        help="Explicitly enable new-turn save confirmation prompts (overrides config.yaml).",
     )
     parser.add_argument(
         "--no-auto-save-prompt",
         dest="auto_save_prompt",
-        action="store_false",
-        help="Disable automatic new-turn save confirmation prompts.",
+        action=_ExplicitBoolFlagAction,
+        const=False,
+        help="Explicitly disable new-turn save confirmation prompts (overrides config.yaml).",
     )
     return parser
 
@@ -3584,16 +4666,43 @@ def main(argv: Optional[List[str]] = None) -> int:
         llm.close()
         return 1
 
+    auto_cfg = cfg.automation.model_copy()
+    has_explicit_cli_policy = any(
+        val is not None
+        for val in (args.mode, args.story_advance, args.story_choices, args.save_policy)
+    )
+    if args.mode is not None:
+        auto_cfg.mode = args.mode
+    elif args.autonomous:
+        auto_cfg.mode = "autonomous"
+    if args.story_advance is not None:
+        auto_cfg.story_advance = args.story_advance
+    if args.story_choices is not None:
+        auto_cfg.story_choices = args.story_choices
+    if args.save_policy is not None:
+        auto_cfg.save_load_policy = args.save_policy
+
+    explicit_policy: Optional[ResolvedAutomationPolicy] = None
+    if has_explicit_cli_policy or args.autonomous or (
+        "automation" in cfg.model_fields_set or bool(cfg.automation.model_fields_set)
+    ):
+        explicit_policy = auto_cfg.resolve_effective()
+
+    explicit_auto_save_prompt: Optional[bool] = (
+        bool(args.auto_save_prompt) if getattr(args, "_auto_save_prompt_explicit", False) else None
+    )
+
     runner = CompanionRunner(
         service=service,
         llm=llm,
         config=cfg,
         start_idle=bool(args.start_idle),
         poll_interval=args.poll_interval,
-        autonomous=bool(args.autonomous),
+        autonomous=True if args.autonomous else None,
         journal_dir=args.journal_dir,
         auto_skip_unread=args.auto_skip_unread,
-        auto_save_prompt=bool(args.auto_save_prompt),
+        auto_save_prompt=explicit_auto_save_prompt,
+        automation_policy=explicit_policy,
     )
     try:
         runner._log(
@@ -3603,7 +4712,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             say="-",
             status=(
                 f"host={llm._host} start_idle={bool(args.start_idle)} "
-                f"autonomous={bool(args.autonomous)} skip_unread={runner.auto_skip_unread}"
+                f"mode={runner.policy.mode} story={runner.policy.story_advance}/{runner.policy.story_choices} "
+                f"explore={runner.policy.allow_map_explore} save={runner._effective_save_load_policy()}"
             ),
         )
         runner.announce_startup(custom_greeting=args.greeting)

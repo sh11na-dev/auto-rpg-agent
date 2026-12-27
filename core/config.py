@@ -136,6 +136,111 @@ class VoiceConfig(BaseModel):
         return None
 
 
+class AutomationConfig(BaseModel):
+    """Cross-engine automation mode and fine-grained story/exploration/save switches."""
+
+    mode: Literal["battle_only", "autonomous"] = "battle_only"
+    story_advance: Optional[Literal["manual", "skip_read_only", "auto_all"]] = None
+    story_choices: Optional[Literal["manual", "confirm", "auto"]] = None
+    allow_map_explore: Optional[bool] = None
+    map_fork_policy: Optional[Literal["manual", "confirm", "auto"]] = None
+    allow_strategy_select: Optional[bool] = None
+    allow_growth_and_camp: Optional[bool] = None
+    allow_party_management: Optional[bool] = None
+    save_load_policy: Optional[Literal["disabled", "confirm", "auto_dedicated_slot"]] = None
+    dedicated_save_slot: Optional[int] = None
+    prompt_save_on_turn_change: bool = True
+    prompt_save_after_boss: bool = True
+
+    def resolve_effective(self) -> "ResolvedAutomationPolicy":
+        """Resolve mode presets and apply explicit non-None fine-grained overrides."""
+        if self.mode == "autonomous":
+            d_story_advance: Literal["manual", "skip_read_only", "auto_all"] = "auto_all"
+            d_story_choices: Literal["manual", "confirm", "auto"] = "auto"
+            d_allow_map_explore = True
+            d_map_fork_policy: Literal["manual", "confirm", "auto"] = "auto"
+            d_allow_strategy_select = True
+            d_allow_growth_and_camp = True
+            d_allow_party_management = True
+            d_save_load_policy: Literal["disabled", "confirm", "auto_dedicated_slot"] = "confirm"
+        else:
+            d_story_advance = "manual"
+            d_story_choices = "manual"
+            d_allow_map_explore = False
+            d_map_fork_policy = "manual"
+            d_allow_strategy_select = False
+            d_allow_growth_and_camp = False
+            d_allow_party_management = False
+            d_save_load_policy = "disabled"
+
+        save_policy = (
+            self.save_load_policy if self.save_load_policy is not None else d_save_load_policy
+        )
+        ded_slot = self.dedicated_save_slot
+        if save_policy == "auto_dedicated_slot" and not _is_valid_save_slot(ded_slot):
+            save_policy = "confirm"
+
+        return ResolvedAutomationPolicy(
+            mode=self.mode,
+            story_advance=self.story_advance if self.story_advance is not None else d_story_advance,
+            story_choices=self.story_choices if self.story_choices is not None else d_story_choices,
+            allow_map_explore=(
+                self.allow_map_explore if self.allow_map_explore is not None else d_allow_map_explore
+            ),
+            map_fork_policy=(
+                self.map_fork_policy if self.map_fork_policy is not None else d_map_fork_policy
+            ),
+            allow_strategy_select=(
+                self.allow_strategy_select
+                if self.allow_strategy_select is not None
+                else d_allow_strategy_select
+            ),
+            allow_growth_and_camp=(
+                self.allow_growth_and_camp
+                if self.allow_growth_and_camp is not None
+                else d_allow_growth_and_camp
+            ),
+            allow_party_management=(
+                self.allow_party_management
+                if self.allow_party_management is not None
+                else d_allow_party_management
+            ),
+            save_load_policy=save_policy,
+            dedicated_save_slot=ded_slot,
+            prompt_save_on_turn_change=bool(self.prompt_save_on_turn_change),
+            prompt_save_after_boss=bool(self.prompt_save_after_boss),
+        )
+
+
+def _is_valid_save_slot(slot: Optional[int]) -> bool:
+    return slot is not None and not isinstance(slot, bool) and isinstance(slot, int) and 0 <= slot < 999
+
+
+class ResolvedAutomationPolicy(BaseModel):
+    """Fully resolved, concrete automation policy with no None preset fields."""
+
+    mode: Literal["battle_only", "autonomous"] = "battle_only"
+    story_advance: Literal["manual", "skip_read_only", "auto_all"] = "manual"
+    story_choices: Literal["manual", "confirm", "auto"] = "manual"
+    allow_map_explore: bool = False
+    map_fork_policy: Literal["manual", "confirm", "auto"] = "manual"
+    allow_strategy_select: bool = False
+    allow_growth_and_camp: bool = False
+    allow_party_management: bool = False
+    save_load_policy: Literal["disabled", "confirm", "auto_dedicated_slot"] = "disabled"
+    dedicated_save_slot: Optional[int] = None
+    prompt_save_on_turn_change: bool = True
+    prompt_save_after_boss: bool = True
+
+    def effective_save_load_policy(self) -> Literal["disabled", "confirm", "auto_dedicated_slot"]:
+        """Return safe runtime save/load policy, downgrading invalid dedicated slot to confirm."""
+        if self.save_load_policy == "auto_dedicated_slot" and not _is_valid_save_slot(
+            self.dedicated_save_slot
+        ):
+            return "confirm"
+        return self.save_load_policy
+
+
 class AppConfig(BaseModel):
     llm: LLMConfig = Field(default_factory=LLMConfig)
     routing: RoutingConfig = Field(default_factory=RoutingConfig)
@@ -143,6 +248,7 @@ class AppConfig(BaseModel):
     knowledge: KnowledgeConfig = Field(default_factory=KnowledgeConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    automation: AutomationConfig = Field(default_factory=AutomationConfig)
 
 
 def load_config(path: Optional[str | Path] = None) -> AppConfig:

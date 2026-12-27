@@ -188,6 +188,10 @@ class MCPHudBridge:
                 "food_state.r10",
                 "food_state.tmp",
                 "auto_skip_unread.flag",
+                "world_state.json",
+                "world_state.tmp",
+                "world_command.json",
+                "world_config.json",
             ):
                 p = self.bridge_dir / fname
                 try:
@@ -477,6 +481,20 @@ class MCPHudBridge:
 
     def is_paused(self) -> bool:
         return bool(self._load_inbox().get("paused", False))
+
+    def clear_stale_pause_if_offline(self) -> bool:
+        """Reset stale `paused: true` left by an offline session without altering message history."""
+        if self.is_pet_online():
+            return False
+        if not self.inbox_path.exists():
+            return False
+        inbox = self._load_inbox()
+        if not bool(inbox.get("paused", False)):
+            return False
+        inbox["paused"] = False
+        inbox["updated_at"] = time.time()
+        _atomic_write_json(self.inbox_path, inbox)
+        return True
 
     def poll_user_messages(
         self,

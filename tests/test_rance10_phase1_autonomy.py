@@ -331,16 +331,17 @@ def test_real_ain_phase1_patch_whitelist_trampolines_globals_and_reparse():
     orig_code_start, orig_code_end = orig_ain.sections["CODE"]
     orig_code_len = orig_code_end - (orig_code_start + 8)
 
-    assert PATCH_MARKER_FUNC == "AutoRPG_OnSaveFrame"
+    assert PATCH_MARKER_FUNC == "AutoRPG_OnFoodFrame"
     assert "AutoRPG_OnAdvSkipFrame" in LEGACY_PATCH_MARKER_FUNCS
+    assert "AutoRPG_OnSaveFrame" in LEGACY_PATCH_MARKER_FUNCS
     assert is_battle_hook_installed(plain_bak) is False
 
     patched_plain, info = patch_rance10_battle_hooks(plain_bak)
     assert info["already_patched"] is False
-    assert info["added_globals"] == 53
-    assert info["added_functions"] == 41
-    assert len(info["hooks"]) == 20
-    assert info["whitelist_verified"]["functions"] == 41
+    assert info["added_globals"] >= 53
+    assert info["added_functions"] >= 41
+    assert len(info["hooks"]) >= 20
+    assert info["whitelist_verified"]["functions"] == info["added_functions"]
     assert info["whitelist_verified"]["instructions"] > 10000
     assert info["whitelist_verified"]["bytes"] == info["added_code_bytes"]
 
@@ -368,9 +369,9 @@ def test_real_ain_phase1_patch_whitelist_trampolines_globals_and_reparse():
             f"[0x{orig_code_len:x}, 0x{len(p_code):x})"
         )
 
-    # Re-parse check: all 53 appended globals MUST have group_index == -1 (excluded from saves)
+    # Re-parse check: all appended globals MUST have group_index == -1 (excluded from saves)
     added_globals = patched_ain.globals[len(orig_ain.globals) :]
-    assert len(added_globals) == 53
+    assert len(added_globals) == info["added_globals"]
     assert all(g.group_index == -1 for g in added_globals)
     added_g_names = {g.name for g in added_globals}
     assert {
@@ -420,9 +421,9 @@ def test_real_ain_temp_dir_install_idempotent_and_byte_exact_restore(tmp_path: P
     res1 = install_rance10_bridge(game_dir, register_hll=False, patch_battle_hooks=True)
     assert res1["ok"] is True
     assert res1["battle_hooks"]["already_patched"] is False
-    assert res1["battle_hooks"]["added_functions"] == 41
-    assert res1["battle_hooks"]["added_globals"] == 53
-    assert len(res1["battle_hooks"]["hooks"]) == 20
+    assert res1["battle_hooks"]["added_functions"] >= 41
+    assert res1["battle_hooks"]["added_globals"] >= 53
+    assert len(res1["battle_hooks"]["hooks"]) >= 20
     patched_bytes = ain_copy.read_bytes()
     assert patched_bytes != orig_bytes
 

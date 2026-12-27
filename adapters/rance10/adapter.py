@@ -1094,6 +1094,158 @@ def parse_r10_dialog_state_snapshot(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+def parse_r10_strategy_state_snapshot(raw_bytes: bytes | str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/strategy_state.r10` emitted by strategy/basecamp hooks."""
+    text = _decode_r10_bytes(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    def _f(val: str, default: float = 0.0) -> float:
+        try:
+            return float(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    if first[0] == "STRAT_IDLE":
+        seq = _i(first[1]) if len(first) > 1 else 0
+        return {
+            "seq": seq,
+            "awaiting_strategy": False,
+            "active": False,
+            "mode": "",
+            "turn": 0,
+            "phase_id": 0,
+            "phase_name": "",
+            "human_count": 0,
+            "human_dead": 0,
+            "human_dead_pct": 0.0,
+            "food_ticket": 0,
+            "countries": [],
+            "quests": [],
+        }
+
+    if first[0] != "STRAT_HEADER" or len(first) < 11:
+        return None
+
+    active = _i(first[2]) != 0
+    mode = first[3].strip()
+    if mode not in ("preparation", "mission", "basecamp", "quest_select"):
+        mode = mode or "quest_select"
+
+    countries: List[Dict[str, Any]] = []
+    quests: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        tag = parts[0]
+        if tag == "COUNTRY" and len(parts) >= 8:
+            countries.append(
+                {
+                    "index": _i(parts[1]),
+                    "name": _strip_r10_tags(parts[2]),
+                    "war_state": _strip_r10_tags(parts[3]),
+                    "player_army": _i(parts[4]),
+                    "enemy_army": _i(parts[5]),
+                    "admiral_dead": _i(parts[6]),
+                    "is_dead": _i(parts[7]) != 0,
+                }
+            )
+        elif tag == "QUEST" and len(parts) >= 7:
+            desc_raw = parts[7] if len(parts) >= 8 else ""
+            quests.append(
+                {
+                    "index": _i(parts[1]),
+                    "quest_id": _i(parts[2]),
+                    "selectable": _i(parts[3]) != 0,
+                    "is_end_turn": _i(parts[4]) != 0,
+                    "category": _strip_r10_tags(parts[5]),
+                    "name": _strip_r10_tags(parts[6]),
+                    "desc": _strip_r10_tags(desc_raw),
+                }
+            )
+
+    return {
+        "seq": _i(first[1]),
+        "awaiting_strategy": active,
+        "active": active,
+        "mode": mode,
+        "turn": _i(first[4]),
+        "phase_id": _i(first[5]),
+        "phase_name": _strip_r10_tags(first[6]),
+        "human_count": _i(first[7]),
+        "human_dead": _i(first[8]),
+        "human_dead_pct": _f(first[9]),
+        "food_ticket": _i(first[10]),
+        "countries": countries,
+        "quests": quests,
+    }
+
+
+def parse_r10_food_state_snapshot(raw_bytes: bytes | str) -> Optional[Dict[str, Any]]:
+    """Parse `.autorpg_bridge/food_state.r10` emitted by SceneFoodTicket hook."""
+    text = _decode_r10_bytes(raw_bytes) if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+    lines = [ln.rstrip("\r") for ln in text.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "END":
+        return None
+    first = lines[0].split("\t")
+
+    def _i(val: str, default: int = 0) -> int:
+        try:
+            return int(val.strip())
+        except (ValueError, AttributeError):
+            return default
+
+    if first[0] == "FOOD_IDLE":
+        seq = _i(first[1]) if len(first) > 1 else 0
+        return {
+            "seq": seq,
+            "awaiting_food": False,
+            "active": False,
+            "food_ticket": 0,
+            "turn": 0,
+            "can_skip": False,
+            "cards": [],
+        }
+
+    if first[0] != "FOOD_HEADER" or len(first) < 6:
+        return None
+
+    active = _i(first[2]) != 0
+    cards: List[Dict[str, Any]] = []
+    for ln in lines[1:-1]:
+        parts = ln.split("\t")
+        if parts[0] == "FCARD" and len(parts) >= 9:
+            cards.append(
+                {
+                    "index": _i(parts[1]),
+                    "card_id": _strip_r10_tags(parts[2]),
+                    "name": _strip_r10_tags(parts[3]),
+                    "star": _i(parts[4]),
+                    "atk": _i(parts[5]),
+                    "hp": _i(parts[6]),
+                    "cost": _i(parts[7], 1),
+                    "selectable": _i(parts[8]) != 0,
+                }
+            )
+
+    return {
+        "seq": _i(first[1]),
+        "awaiting_food": active,
+        "active": active,
+        "food_ticket": _i(first[3]),
+        "turn": _i(first[4]),
+        "can_skip": _i(first[5]) != 0,
+        "cards": cards,
+    }
+
+
 class Rance10BridgeAdapter(FileBridgeAdapter):
     """Connects AutoRPG-Agent to a live Rance 10 instance via AIN hook (`state.r10`) or DLL (`state.json`)."""
 
@@ -1134,6 +1286,10 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self.r10_save_command_path = self.bridge_dir / "save_cmd.r10"
         self.r10_dialog_state_path = self.bridge_dir / "dialog_state.r10"
         self.r10_dialog_command_path = self.bridge_dir / "dialog_cmd.r10"
+        self.r10_strategy_state_path = self.bridge_dir / "strategy_state.r10"
+        self.r10_strategy_command_path = self.bridge_dir / "strategy_cmd.r10"
+        self.r10_food_state_path = self.bridge_dir / "food_state.r10"
+        self.r10_food_command_path = self.bridge_dir / "food_cmd.r10"
         self._last_result_key: Optional[tuple[int, float]] = None
         self._stale_result_cutoff: float = 0.0
         self._active_mode: str = "json"
@@ -1142,6 +1298,8 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         self._was_in_battle: bool = False
         self._last_battle_turn: int = 0
         self._last_save_cmd_seq: int = 0
+        self._last_strategy_cmd_seq: int = 0
+        self._last_food_cmd_seq: int = 0
         atexit.register(self._cleanup_flags)
 
     def _cleanup_flags(self) -> None:
@@ -1494,6 +1652,97 @@ class Rance10BridgeAdapter(FileBridgeAdapter):
         tmp_path = self.r10_dialog_command_path.with_suffix(".tmp")
         tmp_path.write_text(payload, encoding="ascii")
         os.replace(tmp_path, self.r10_dialog_command_path)
+        return True
+
+    def read_strategy_state(self) -> Optional[Dict[str, Any]]:
+        """Read active strategy / quest-select / basecamp snapshot (`strategy_state.r10`)."""
+        if not self._attached or not self.r10_strategy_state_path.exists():
+            return None
+        try:
+            raw = self.r10_strategy_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_strategy_state_snapshot(raw)
+        except OSError:
+            return None
+        if not parsed or not parsed.get("active"):
+            return None
+        return parsed
+
+    def execute_strategy_select(
+        self,
+        seq: int,
+        quest_index: int,
+        quest_id: int = 0,
+    ) -> bool:
+        """Select a quest/basecamp event (`strategy_cmd.r10`) with monotonic cmd_seq replay protection."""
+        if not self._attached:
+            return False
+        if isinstance(quest_index, bool) or isinstance(quest_id, bool):
+            return False
+        try:
+            idx_int = int(quest_index)
+            qid_int = int(quest_id)
+        except (TypeError, ValueError):
+            return False
+        if idx_int < 0 or qid_int < 0:
+            return False
+        cmd_seq = max(int(seq), self._last_strategy_cmd_seq + 1)
+        self._last_strategy_cmd_seq = cmd_seq
+        payload = f"{cmd_seq}\n{idx_int}\n{qid_int}\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_strategy_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_strategy_command_path)
+        return True
+
+    def read_food_state(self) -> Optional[Dict[str, Any]]:
+        """Read active SceneFoodTicket snapshot (`food_state.r10`)."""
+        if not self._attached or not self.r10_food_state_path.exists():
+            return None
+        try:
+            raw = self.r10_food_state_path.read_bytes()
+            if not raw.strip():
+                return None
+            parsed = parse_r10_food_state_snapshot(raw)
+        except OSError:
+            return None
+        if not parsed or not parsed.get("active"):
+            return None
+        return parsed
+
+    def execute_food_action(
+        self,
+        seq: int,
+        op: str,
+        card_index: int = -1,
+    ) -> bool:
+        """Send SceneFoodTicket action (`pick_card` or `finish`) with monotonic cmd_seq replay protection."""
+        if not self._attached:
+            return False
+        op_map = {
+            "pick_card": 1,
+            "finish": 2,
+        }
+        op_norm = str(op).strip().lower()
+        op_code = op_map.get(op_norm)
+        if op_code is None:
+            return False
+        if isinstance(card_index, bool):
+            return False
+        try:
+            cidx_int = int(card_index)
+        except (TypeError, ValueError):
+            return False
+        if op_norm == "pick_card" and cidx_int < 0:
+            return False
+        cmd_seq = max(int(seq), self._last_food_cmd_seq + 1)
+        self._last_food_cmd_seq = cmd_seq
+        payload = f"{cmd_seq}\n{op_code}\n{cidx_int}\n"
+        self.bridge_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.r10_food_command_path.with_suffix(".tmp")
+        tmp_path.write_text(payload, encoding="ascii")
+        os.replace(tmp_path, self.r10_food_command_path)
         return True
 
     def read_card_select(self) -> Optional[Dict[str, Any]]:

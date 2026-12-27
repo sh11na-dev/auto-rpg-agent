@@ -183,6 +183,10 @@ class MCPHudBridge:
                 "dialog_state.tmp",
                 "save_slots.r10",
                 "save_slots.tmp",
+                "strategy_state.r10",
+                "strategy_state.tmp",
+                "food_state.r10",
+                "food_state.tmp",
                 "auto_skip_unread.flag",
             ):
                 p = self.bridge_dir / fname

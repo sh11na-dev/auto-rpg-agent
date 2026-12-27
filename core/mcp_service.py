@@ -34,9 +34,12 @@ _STABLE_NON_BATTLE_PHASES = frozenset(
         "dialog_choice",
         "cp_select",
         "title",
+        "food_ticket",
+        "strategy_select",
     }
 )
 _VALID_TITLE_ACTIONS = frozenset({"new_game", "chapter1", "load_menu", "chapter2"})
+_VALID_FOOD_OPS = frozenset({"pick_card", "finish"})
 
 
 def _annotate_card_select(cs: Dict[str, Any]) -> Dict[str, Any]:
@@ -266,6 +269,21 @@ class BattleSessionService:
                 status_line="标题界面 · 等待建档或读档确认",
                 clear_fork=False,
             )
+        elif phase == "food_ticket" and isinstance(world.get("food"), dict):
+            fd = world["food"]
+            line = f"食券养成 · T{fd.get('turn', '?')} · 食券 {fd.get('food_ticket', 0)}"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
+        elif phase == "strategy_select" and isinstance(world.get("strategy"), dict):
+            strat = world["strategy"]
+            mode_cn = {
+                "preparation": "准备阶段",
+                "mission": "作战选关",
+                "basecamp": "据点事件",
+                "quest_select": "任务选择",
+            }.get(str(strat.get("mode") or ""), "大战略")
+            dead_pct = float(strat.get("human_dead_pct", 0.0) or 0.0)
+            line = f"T{strat.get('turn', '?')} {mode_cn} · 死亡{dead_pct:.1f}% · 食券{strat.get('food_ticket', 0)}"
+            self._hud_bridge.update_status(phase=phase, status_line=line, clear_fork=not has_save_confirm)
         elif phase == "quest_map_fork" and isinstance(world.get("map"), dict):
             ms = world["map"]
             sels = list(ms.get("selectable") or [])
@@ -737,6 +755,38 @@ class BattleSessionService:
                 self._sync_hud_world(res)
                 return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
 
+            read_food = getattr(self._adapter, "read_food_state", None)
+            fd = read_food() if callable(read_food) else None
+            if isinstance(fd, dict) and (fd.get("awaiting_food") or fd.get("active")):
+                norm_fd = dict(fd)
+                norm_fd["awaiting_food"] = True
+                norm_fd["active"] = True
+                res = {
+                    "ok": True,
+                    "phase": "food_ticket",
+                    "in_battle": False,
+                    "food": norm_fd,
+                }
+                self._attach_save_slots(res)
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
+            read_strategy = getattr(self._adapter, "read_strategy_state", None)
+            strat = read_strategy() if callable(read_strategy) else None
+            if isinstance(strat, dict) and (strat.get("awaiting_strategy") or strat.get("active")):
+                norm_strat = dict(strat)
+                norm_strat["awaiting_strategy"] = True
+                norm_strat["active"] = True
+                res = {
+                    "ok": True,
+                    "phase": "strategy_select",
+                    "in_battle": False,
+                    "strategy": norm_strat,
+                }
+                self._attach_save_slots(res)
+                self._sync_hud_world(res)
+                return self._attach_hud_inbox(res, consume_inbox=consume_inbox)
+
             read_map = getattr(self._adapter, "read_map_state", None)
             ms = read_map() if callable(read_map) else None
             if ms:
@@ -798,12 +848,17 @@ class BattleSessionService:
         slot: int = -1,
         confirmed: bool = False,
         auto_skip_unread: Optional[bool] = None,
+        quest_index: int = -1,
+        quest_id: int = 0,
+        food_op: str = "pick_card",
+        card_index: int = -1,
     ) -> Dict[str, Any]:
         """Execute a non-battle dungeon/prep/campaign action with optional Speak-Then-Act and fast-forward.
 
         Supported actions: `start_battle`, `advance_map`, `pick_card`, `apply_party_ops`,
         `set_auto_result`, `fast_forward`, `title_action`, `cp_select`, `dialog_choice`,
-        `save_game`, `load_game`, `refresh_saves`, `set_auto_skip_unread`.
+        `save_game`, `load_game`, `refresh_saves`, `set_auto_skip_unread`,
+        `select_quest`, `food_action`.
         """
         if self._adapter is None:
             return {"ok": False, "error": "No game attached. Call attach_game(adapter=...) first."}
@@ -830,6 +885,33 @@ class BattleSessionService:
                 return {
                     "ok": False,
                     "error": f"Invalid title_action '{t_act}'. Expected one of {sorted(_VALID_TITLE_ACTIONS)}.",
+                }
+
+        if action == "select_quest":
+            if isinstance(quest_index, bool) or not isinstance(quest_index, int) or quest_index < 0:
+                return {
+                    "ok": False,
+                    "error": "select_quest requires a non-negative integer `quest_index`.",
+                }
+            if isinstance(quest_id, bool) or not isinstance(quest_id, int):
+                return {
+                    "ok": False,
+                    "error": "select_quest requires an integer `quest_id`.",
+                }
+
+        if action == "food_action":
+            norm_food_op = str(food_op or "").strip()
+            if norm_food_op not in _VALID_FOOD_OPS:
+                return {
+                    "ok": False,
+                    "error": f"Invalid food_op '{norm_food_op}'. Expected one of {sorted(_VALID_FOOD_OPS)}.",
+                }
+            if norm_food_op == "pick_card" and (
+                isinstance(card_index, bool) or not isinstance(card_index, int) or card_index < 0
+            ):
+                return {
+                    "ok": False,
+                    "error": "food_action with food_op='pick_card' requires a non-negative integer `card_index`.",
                 }
 
         speech_sync: Optional[Dict[str, Any]] = None
@@ -913,6 +995,14 @@ class BattleSessionService:
                 return {"ok": False, "error": "set_auto_skip_unread requires boolean `auto_skip_unread`."}
             fn = getattr(self._adapter, "set_auto_skip_unread", None)
             ok = bool(fn(bool(auto_skip_unread))) if callable(fn) else False
+        elif action == "select_quest":
+            fn = getattr(self._adapter, "execute_strategy_select", None)
+            ok = bool(fn(seq, int(quest_index), int(quest_id))) if callable(fn) else False
+        elif action == "food_action":
+            fn = getattr(self._adapter, "execute_food_action", None)
+            norm_food_op = str(food_op or "").strip()
+            target_card_idx = int(card_index) if norm_food_op == "pick_card" else -1
+            ok = bool(fn(seq, norm_food_op, target_card_idx)) if callable(fn) else False
         elif action == "set_auto_result":
             ok = True
         elif action == "fast_forward":

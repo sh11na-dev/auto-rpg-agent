@@ -108,6 +108,24 @@ _CP_SELECT_SYSTEM_PROMPT = (
     "4. 只输出严格JSON：{\"toggle_indices\":[0],\"say\":\"...\"}。"
 )
 
+_STRATEGY_SELECT_SYSTEM_PROMPT = (
+    "你是单机RPG大战略规划AI。结合当前回合、人类死亡率、四国战况、可选任务或据点事件与周目记忆，选择最优一项推进。\n"
+    "硬性约束：\n"
+    "1. quest_index 必须是输入 quests 中存在的整数 index；若有 pending_directive 且存在合法对应项则优先满足。\n"
+    "2. 优先解救濒危或交战国、推进主线与高收益据点事件；仅当无更好可选任务时才选择 is_end_turn 项。\n"
+    "3. next_goal 用15字以内概括下一步战略目标；say 用18-28字自然口语解释为何选该任务或据点事件。\n"
+    "4. 只输出严格JSON，包含 quest_index（整数）、next_goal（字符串）、say（字符串）三个键。"
+)
+
+_FOOD_TICKET_SYSTEM_PROMPT = (
+    "你是单机RPG养成规划AI。结合剩余食券、可强化卡牌面板与周目记忆，决定给哪张卡使用食券或结束强化。\n"
+    "硬性约束：\n"
+    "1. op 仅可为 pick_card 或 finish；选 pick_card 时 card_index 必须是输入 cards 中 cost<=food_ticket 的整数 index。\n"
+    "2. 优先投资主力核心输出或高星高攻成长卡；无划算目标时选择 finish。\n"
+    "3. say 用15-25字自然口语说明给哪张卡吃食券及理由，或说明为何结束强化。\n"
+    "4. 只输出严格JSON，包含 op（字符串）、card_index（整数）、say（字符串）三个键。"
+)
+
 # ---------------------------------------------------------------------------
 # Fast zero-latency control word tables
 # ---------------------------------------------------------------------------
@@ -622,6 +640,7 @@ class CompanionRunner:
         autonomous: bool = False,
         journal_dir: str | Path = DEFAULT_JOURNAL_DIR,
         auto_skip_unread: Optional[bool] = None,
+        auto_save_prompt: bool = True,
     ) -> None:
         self.service = service
         self.llm = llm
@@ -635,13 +654,16 @@ class CompanionRunner:
         self.auto_skip_unread: bool = (
             bool(auto_skip_unread) if auto_skip_unread is not None else self.autonomous
         )
+        self.auto_save_prompt: bool = bool(auto_save_prompt)
         self._auto_skip_synced: bool = False
+        self._auto_result_synced: bool = False
 
         self.journal: CampaignJournal = CampaignJournal(slot=None, base_dir=self.journal_dir)
         self._planned_slot: Optional[int] = None
         self.pending_save_confirm: Optional[Dict[str, Any]] = None
         self.pending_dialog_confirm: Optional[Dict[str, Any]] = None
         self._last_save_prompt_key: Optional[Tuple[int, str]] = None
+        self._turn_save_prompted: set[int] = set()
 
         self.running: bool = not bool(start_idle)
         self.paused: bool = False
@@ -695,21 +717,35 @@ class CompanionRunner:
             pass
 
     def _sync_auto_skip_unread_once(self) -> None:
-        if self._auto_skip_synced or not self.auto_skip_unread:
-            return
-        self._auto_skip_synced = True
         adapter = getattr(self.service, "_adapter", None)
-        if adapter is None or not callable(getattr(adapter, "set_auto_skip_unread", None)):
-            return
-        try:
-            self.service.advance_world(
-                action="set_auto_skip_unread",
-                auto_skip_unread=True,
-                wait_seconds=0.0,
-                wait_for_speech="none",
-            )
-        except Exception:
-            pass
+        if not self._auto_skip_synced and self.auto_skip_unread:
+            self._auto_skip_synced = True
+            if adapter is not None and callable(getattr(adapter, "set_auto_skip_unread", None)):
+                try:
+                    self.service.advance_world(
+                        action="set_auto_skip_unread",
+                        auto_skip_unread=True,
+                        wait_seconds=0.0,
+                        wait_for_speech="none",
+                    )
+                except Exception:
+                    pass
+        if not self._auto_result_synced and self.autonomous:
+            self._auto_result_synced = True
+            if adapter is not None and (
+                callable(getattr(adapter, "set_auto_advance_result", None))
+                or callable(getattr(adapter, "set_auto_skip_summary", None))
+            ):
+                try:
+                    self.service.advance_world(
+                        action="set_auto_result",
+                        auto_result=True,
+                        auto_skip_summary=True,
+                        wait_seconds=0.0,
+                        wait_for_speech="none",
+                    )
+                except Exception:
+                    pass
 
     def _save_journal_if_bound(self) -> None:
         if self.journal.slot is not None and self.journal.slot >= 0:
@@ -1183,6 +1219,8 @@ class CompanionRunner:
             else:
                 self._planned_slot = None
             self.journal = CampaignJournal(slot=None, base_dir=self.journal_dir)
+            self._turn_save_prompted.clear()
+            self._last_save_prompt_key = None
             slot_hint = f"拟用{self._planned_slot}号槽" if self._planned_slot is not None else "槽位待定"
             self.journal.record_decision("title", "new_game", slot_hint)
             say = (
@@ -1266,6 +1304,8 @@ class CompanionRunner:
                     "slot": target_slot,
                     "result": res,
                 }
+            self._turn_save_prompted.clear()
+            self._last_save_prompt_key = None
             self._save_journal_if_bound()
             self._log(
                 "读档执行",
@@ -1331,8 +1371,10 @@ class CompanionRunner:
         self.journal.slot = target_slot
         self._planned_slot = target_slot
         cur_turn = int(pending.get("current_turn", 0) or 0)
-        if cur_turn > 0:
-            self.journal.update_progress(turn=cur_turn)
+        saved_turn = cur_turn if cur_turn > 0 else int(self.journal.current_turn or 0)
+        if saved_turn > 0:
+            self.journal.update_progress(turn=saved_turn)
+            self.journal.mark_saved_turn(saved_turn)
         self.journal.record_decision("save_game", f"slot_{target_slot}", reason or label)
         self.journal.save(slot=target_slot)
         self._log(
@@ -2413,6 +2455,390 @@ class CompanionRunner:
             "result": res,
         }
 
+    def handle_strategy_select(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        """Use smart_model to plan grand-strategy preparation, mission, or basecamp selection."""
+        if not self.autonomous:
+            return {"ok": True, "waiting": True, "autonomous": False}
+
+        strat = world.get("strategy") if isinstance(world.get("strategy"), dict) else {}
+        seq = int(strat.get("seq", 0) or 0)
+        mode = str(strat.get("mode") or "quest_select").strip().lower()
+        turn = max(0, int(strat.get("turn", 0) or 0))
+        human_dead_pct = round(max(0.0, float(strat.get("human_dead_pct", 0.0) or 0.0)), 2)
+        food_ticket = max(0, int(strat.get("food_ticket", 0) or 0))
+        countries = [c for c in (strat.get("countries") or []) if isinstance(c, dict)]
+        all_quests = [q for q in (strat.get("quests") or []) if isinstance(q, dict)]
+
+        self.journal.update_strategy_snapshot(
+            turn=turn if turn > 0 else None,
+            human_dead_pct=human_dead_pct,
+            countries=countries,
+        )
+
+        # New-turn save confirmation reminder (strictly requires explicit player confirmation; once per turn)
+        save_slots = world.get("save_slots") if isinstance(world.get("save_slots"), dict) else None
+        if (
+            self.auto_save_prompt
+            and turn >= 2
+            and turn > int(self.journal.last_saved_turn or 0)
+            and turn not in self._turn_save_prompted
+            and self.pending_save_confirm is None
+            and isinstance(save_slots, dict)
+            and save_slots.get("can_save") is True
+        ):
+            self._turn_save_prompted.add(turn)
+            save_detail = self.request_save_confirmation(
+                world=world,
+                reason=f"进入第{turn}回合大战略阶段",
+            )
+            if save_detail.get("ok") and save_detail.get("waiting"):
+                if self.pending_save_confirm is not None:
+                    prev_turn = int(self.pending_save_confirm.get("current_turn", 0) or 0)
+                    if turn > prev_turn:
+                        self.pending_save_confirm["current_turn"] = turn
+                return {
+                    "ok": True,
+                    "waiting": True,
+                    "save_prompted": True,
+                    "turn": turn,
+                    "detail": save_detail,
+                }
+
+        selectable_quests = [q for q in all_quests if bool(q.get("selectable"))]
+        if not selectable_quests:
+            return {
+                "ok": False,
+                "waiting": True,
+                "error": "no_selectable_quests",
+                "mode": mode,
+                "turn": turn,
+            }
+
+        compact_countries: List[Dict[str, Any]] = []
+        for idx, c in enumerate(countries):
+            compact_countries.append(
+                {
+                    "index": int(c.get("index", idx)),
+                    "name": str(c.get("name") or f"国家{idx}")[:24],
+                    "war_state": str(c.get("war_state") or "")[:20],
+                    "player_army": int(c.get("player_army", 0) or 0),
+                    "enemy_army": int(c.get("enemy_army", 0) or 0),
+                    "admiral_dead": int(c.get("admiral_dead", 0) or 0),
+                    "is_dead": bool(c.get("is_dead", False)),
+                }
+            )
+
+        compact_quests: List[Dict[str, Any]] = []
+        quest_by_index: Dict[int, Dict[str, Any]] = {}
+        for idx, q in enumerate(selectable_quests):
+            q_idx = int(q.get("index", idx))
+            item = {
+                "index": q_idx,
+                "quest_id": int(q.get("quest_id", 0) or 0),
+                "is_end_turn": bool(q.get("is_end_turn", False)),
+                "category": str(q.get("category") or "")[:24],
+                "name": str(q.get("name") or f"任务{q_idx}")[:48],
+                "desc": str(q.get("desc") or "")[:80],
+            }
+            compact_quests.append(item)
+            quest_by_index[q_idx] = item
+
+        ctx: Dict[str, Any] = {
+            "mode": mode,
+            "turn": turn,
+            "human_dead_pct": human_dead_pct,
+            "food_ticket": food_ticket,
+            "countries": compact_countries,
+            "quests": compact_quests,
+            "journal_summary": self.journal.to_prompt_summary(max_chars=520),
+        }
+        if self.pending_directive:
+            ctx["pending_directive"] = self.pending_directive
+
+        messages = [
+            {"role": "system", "content": _STRATEGY_SELECT_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        chosen: Optional[Dict[str, Any]] = None
+        next_goal = ""
+        say = ""
+        used_fallback = False
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.smart_model,
+                max_tokens=220,
+            )
+            raw_q_idx = parsed.get("quest_index")
+            if raw_q_idx is not None and not isinstance(raw_q_idx, bool):
+                try:
+                    cand_idx = int(raw_q_idx)
+                    if cand_idx in quest_by_index:
+                        chosen = quest_by_index[cand_idx]
+                except (TypeError, ValueError):
+                    pass
+            next_goal = str(parsed.get("next_goal") or "").strip()[:60]
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            used_fallback = True
+
+        # Hard safety fallback: first non-end-turn selectable quest, else first end-turn item
+        if chosen is None:
+            used_fallback = True
+            say = ""
+            non_end = [q for q in compact_quests if not q["is_end_turn"]]
+            chosen = non_end[0] if non_end else compact_quests[0]
+
+        if not say:
+            if mode == "basecamp":
+                say = f"据点阶段先触发「{chosen['name']}」，稳步补强实力和局势！"
+            elif chosen["is_end_turn"]:
+                say = f"本回合可办事项已妥，选择「{chosen['name']}」进入下一阶段。"
+            else:
+                say = f"第{turn}回合优先执行「{chosen['name']}」，争取把战局主动权抓在手里！"
+
+        res = self.service.advance_world(
+            action="select_quest",
+            seq=seq,
+            quest_index=int(chosen["index"]),
+            quest_id=int(chosen["quest_id"]),
+            auto_result=True,
+            auto_skip_summary=True,
+            say=say,
+            wait_for_speech="finished",
+            wait_seconds=4.0,
+        )
+
+        self.journal.update_strategy_snapshot(
+            turn=turn if turn > 0 else None,
+            human_dead_pct=human_dead_pct,
+            countries=countries,
+        )
+        if next_goal:
+            self.journal.update_progress(next_goal=next_goal)
+        decision_cat = "basecamp" if mode == "basecamp" else f"strategy_{mode}"
+        self.journal.record_decision(
+            decision_cat,
+            chosen["name"],
+            next_goal or chosen["category"] or mode,
+        )
+        self._save_journal_if_bound()
+        if self.pending_directive and res.get("ok"):
+            self.pending_directive = None
+
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        log_tag = "据点事件" if mode == "basecamp" else "战略选关"
+        fallback_tag = "[兜底] " if used_fallback else ""
+        self._log(
+            log_tag,
+            llm_ms=llm_ms,
+            decision=f"{fallback_tag}T{turn}({mode}) q={chosen['index']}/{chosen['quest_id']}({chosen['name']})",
+            say=say,
+            status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')} model={self.llm.smart_model}",
+        )
+        self._drain_world_feedback(res)
+        return {
+            "ok": bool(res.get("ok")),
+            "mode": mode,
+            "turn": turn,
+            "quest_index": int(chosen["index"]),
+            "quest_id": int(chosen["quest_id"]),
+            "chosen": chosen,
+            "next_goal": next_goal,
+            "say": say,
+            "used_fallback": used_fallback,
+            "model": self.llm.smart_model,
+            "llm_ms": llm_ms,
+            "result": res,
+        }
+
+    def handle_food_ticket(self, world: Dict[str, Any]) -> Dict[str, Any]:
+        """Use smart_model to spend food tickets on high-value cards, or finish immediately when empty."""
+        if not self.autonomous:
+            return {"ok": True, "waiting": True, "autonomous": False}
+
+        fd = world.get("food") if isinstance(world.get("food"), dict) else {}
+        seq = int(fd.get("seq", 0) or 0)
+        food_ticket = max(0, int(fd.get("food_ticket", 0) or 0))
+        turn = max(0, int(fd.get("turn", 0) or 0))
+        can_skip = bool(fd.get("can_skip", True))
+        all_cards = [c for c in (fd.get("cards") or []) if isinstance(c, dict)]
+
+        selectable_cards: List[Dict[str, Any]] = []
+        card_by_index: Dict[int, Dict[str, Any]] = {}
+        for idx, c in enumerate(all_cards):
+            if not bool(c.get("selectable")):
+                continue
+            c_idx = int(c.get("index", idx))
+            item = {
+                "index": c_idx,
+                "card_id": str(c.get("card_id") or ""),
+                "name": str(c.get("name") or f"卡牌{c_idx}")[:36],
+                "star": int(c.get("star", 0) or 0),
+                "atk": int(c.get("atk", 0) or 0),
+                "hp": int(c.get("hp", 0) or 0),
+                "cost": max(0, int(c.get("cost", 0) or 0)),
+            }
+            selectable_cards.append(item)
+            card_by_index[c_idx] = item
+
+        affordable_cards = [c for c in selectable_cards if c["cost"] <= food_ticket]
+
+        # Fast path: no tickets or no selectable/affordable cards -> finish directly without wasting an LLM call
+        if food_ticket <= 0 or not selectable_cards or not affordable_cards:
+            say = (
+                "食券已经用完啦，结束强化继续推进！"
+                if food_ticket <= 0
+                else "当前没有可消费食券强化的卡牌，直接结束养成阶段。"
+            )
+            res = self.service.advance_world(
+                action="food_action",
+                seq=seq,
+                food_op="finish",
+                card_index=-1,
+                auto_result=True,
+                auto_skip_summary=True,
+                say=say,
+                wait_for_speech="finished",
+                wait_seconds=3.0,
+            )
+            self.journal.record_decision("food_ticket", "finish", f"余券{food_ticket}")
+            self._save_journal_if_bound()
+            world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+            self._log(
+                "食券养成",
+                llm_ms=0,
+                decision=f"finish(快捷结束/余券{food_ticket})",
+                say=say,
+                status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')}",
+            )
+            self._drain_world_feedback(res)
+            return {
+                "ok": bool(res.get("ok")),
+                "op": "finish",
+                "card_index": -1,
+                "say": say,
+                "used_llm": False,
+                "used_fallback": False,
+                "llm_ms": 0,
+                "result": res,
+            }
+
+        ctx: Dict[str, Any] = {
+            "turn": turn,
+            "food_ticket": food_ticket,
+            "can_skip": can_skip,
+            "cards": selectable_cards,
+            "journal_summary": self.journal.to_prompt_summary(max_chars=420),
+        }
+        messages = [
+            {"role": "system", "content": _FOOD_TICKET_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))},
+        ]
+
+        llm_ms = 0
+        raw_op = ""
+        raw_card_idx: Any = None
+        say = ""
+        used_fallback = False
+        try:
+            parsed, llm_ms = self.llm.chat_json(
+                messages,
+                model=self.llm.smart_model,
+                max_tokens=180,
+            )
+            raw_op = str(parsed.get("op") or "").strip().lower()
+            raw_card_idx = parsed.get("card_index")
+            say = str(parsed.get("say") or "").strip()
+        except Exception:
+            used_fallback = True
+
+        final_op = "finish"
+        chosen_card: Optional[Dict[str, Any]] = None
+        if raw_op == "finish" and can_skip:
+            final_op = "finish"
+        elif raw_op == "pick_card" and raw_card_idx is not None and not isinstance(raw_card_idx, bool):
+            try:
+                cand_idx = int(raw_card_idx)
+                cand = card_by_index.get(cand_idx)
+                if cand is not None and cand["cost"] <= food_ticket:
+                    final_op = "pick_card"
+                    chosen_card = cand
+                else:
+                    used_fallback = True
+            except (TypeError, ValueError):
+                used_fallback = True
+        else:
+            used_fallback = True
+
+        if used_fallback:
+            say = ""
+            if affordable_cards:
+                chosen_card = max(
+                    affordable_cards,
+                    key=lambda c: (int(c["atk"]), int(c["star"]), int(c["hp"]), -int(c["index"])),
+                )
+                final_op = "pick_card"
+            else:
+                final_op = "finish"
+                chosen_card = None
+
+        final_card_idx = int(chosen_card["index"]) if (final_op == "pick_card" and chosen_card is not None) else -1
+        if not say:
+            if final_op == "pick_card" and chosen_card is not None:
+                say = f"把食券喂给{chosen_card['name']}，进一步拉高主力战力！"
+            else:
+                say = "先保留剩余食券，结束本轮强化继续推进。"
+
+        res = self.service.advance_world(
+            action="food_action",
+            seq=seq,
+            food_op=final_op,
+            card_index=final_card_idx,
+            auto_result=True,
+            auto_skip_summary=True,
+            say=say,
+            wait_for_speech="finished",
+            wait_seconds=3.0,
+        )
+
+        if final_op == "pick_card" and chosen_card is not None:
+            rem_ticket = max(0, food_ticket - int(chosen_card["cost"]))
+            self.journal.record_decision(
+                "food_ticket",
+                f"强化{chosen_card['name']}",
+                f"耗{chosen_card['cost']}券/余{rem_ticket}",
+            )
+            dec_text = f"{'[兜底] ' if used_fallback else ''}pick_card={final_card_idx}({chosen_card['name']} cost={chosen_card['cost']})"
+        else:
+            self.journal.record_decision("food_ticket", "finish", f"余券{food_ticket}")
+            dec_text = f"{'[兜底] ' if used_fallback else ''}finish(余券{food_ticket})"
+        self._save_journal_if_bound()
+
+        world_after = res.get("world") if isinstance(res.get("world"), dict) else {}
+        self._log(
+            "食券养成",
+            llm_ms=llm_ms,
+            decision=dec_text,
+            say=say,
+            status=f"ok={res.get('ok')} -> {world_after.get('phase', '-')} model={self.llm.smart_model}",
+        )
+        self._drain_world_feedback(res)
+        return {
+            "ok": bool(res.get("ok")),
+            "op": final_op,
+            "card_index": final_card_idx,
+            "chosen": chosen_card,
+            "say": say,
+            "used_llm": True,
+            "used_fallback": used_fallback,
+            "model": self.llm.smart_model,
+            "llm_ms": llm_ms,
+            "result": res,
+        }
+
     # ---- 3b. Map Fork Advisor (Non-autonomous: NEVER auto-picks) ----
 
     def advise_map_fork(self, world: Dict[str, Any]) -> Dict[str, Any]:
@@ -2946,6 +3372,20 @@ class CompanionRunner:
                 return {"action": "title", "detail": detail}
             return {"action": "title", "detail": {"waiting": True}}
 
+        if phase == "food_ticket":
+            self._last_logged_idle_phase = ""
+            if self.autonomous:
+                detail = self.handle_food_ticket(world)
+                return {"action": "food_ticket", "detail": detail}
+            return {"action": "food_ticket", "detail": {"waiting": True}}
+
+        if phase == "strategy_select":
+            self._last_logged_idle_phase = ""
+            if self.autonomous:
+                detail = self.handle_strategy_select(world)
+                return {"action": "strategy_select", "detail": detail}
+            return {"action": "strategy_select", "detail": {"waiting": True}}
+
         if phase == "quest_map_fork":
             self._last_logged_idle_phase = ""
             if self.autonomous:
@@ -2996,18 +3436,34 @@ class CompanionRunner:
                 if self.stopped:
                     break
                 act = res.get("action")
-                if act in (
-                    "idle_waiting",
-                    "paused",
-                    "idle",
-                    "animating",
-                    "error",
-                    "waiting_save_confirm",
-                    "save_confirm_reprompt",
-                    "save_confirm_rejected",
-                ) or (
-                    act in ("map_fork", "title", "request_save", "request_load", "dialog_choice", "cp_select")
-                    and (res.get("detail") or {}).get("waiting")
+                detail = res.get("detail") if isinstance(res.get("detail"), dict) else {}
+                if (
+                    act
+                    in (
+                        "idle_waiting",
+                        "paused",
+                        "idle",
+                        "animating",
+                        "error",
+                        "waiting_save_confirm",
+                        "save_confirm_reprompt",
+                        "save_confirm_rejected",
+                    )
+                    or detail.get("ok") is False
+                    or (
+                        act
+                        in (
+                            "map_fork",
+                            "title",
+                            "request_save",
+                            "request_load",
+                            "dialog_choice",
+                            "cp_select",
+                            "strategy_select",
+                            "food_ticket",
+                        )
+                        and detail.get("waiting")
+                    )
                 ):
                     self._sleep_fn(self.poll_interval)
         except KeyboardInterrupt:
@@ -3085,6 +3541,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_false",
         help="Explicitly disable auto-skip unread story text.",
     )
+    parser.add_argument(
+        "--auto-save-prompt",
+        dest="auto_save_prompt",
+        action="store_true",
+        default=True,
+        help="Prompt for player save confirmation upon entering a new strategy turn >= 2 (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-auto-save-prompt",
+        dest="auto_save_prompt",
+        action="store_false",
+        help="Disable automatic new-turn save confirmation prompts.",
+    )
     return parser
 
 
@@ -3124,6 +3593,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         autonomous=bool(args.autonomous),
         journal_dir=args.journal_dir,
         auto_skip_unread=args.auto_skip_unread,
+        auto_save_prompt=bool(args.auto_save_prompt),
     )
     try:
         runner._log(

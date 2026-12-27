@@ -30,7 +30,8 @@ Recommended low-context & Speak-Then-Act workflow:
 4. Outside combat, combine announce -> wait for speech -> act -> auto-advance straight tiles in ONE call via `advance_world(action=..., say="...", wait_for_speech="finished", fast_forward_max_tiles=10)` (or `action="fast_forward"`).
 5. Confirm-Before-Act (ONLY for map forks): whenever hitting a map fork (`quest_map_fork`), call `post_hud_message(...)` stating your proposed route and a concise reason in natural language, and pass `fork_options` with `recommended: true` (and optional brief `reason`) on the proposed route so the player can confirm by clicking or saying "好的"/"听你的"/"选2".
 6. Treasure chests (`card_select`, including rare/event chests): do NOT pause for a confirmation popup; pick the best card directly via `advance_world(action="pick_card", ..., say="...", fast_forward_max_tiles=10)` while briefly announcing which card you picked and why (`recommended_policy="auto_pick_best"`).
-7. As soon as a battle or quest segment completes, call `get_session_summary()` if reporting back to a parent chat.
+7. Grand strategy & basecamp (`strategy_select`) and food-ticket upgrades (`food_ticket`): inspect `strategy` (turn, human_dead_pct, four nations, selectable quests) or `food` (food_ticket, selectable cards) from `observe_world()`, then commit via `advance_world(action="select_quest", seq=..., quest_index=..., quest_id=..., say="...")` or `advance_world(action="food_action", seq=..., food_op="pick_card"|"finish", card_index=..., say="...")`.
+8. As soon as a battle or quest segment completes, call `get_session_summary()` if reporting back to a parent chat.
 """
 
 
@@ -143,7 +144,8 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         description=(
             "Observe the current live game phase across battle, treasure card selection (card_select), "
             "pre-battle briefing (battle_info), dialog choices (dialog_choice), CP bonus setup (cp_select), "
-            "title screen (title), quest map routes (quest_map / quest_map_fork), and battle result, "
+            "title screen (title), food-ticket upgrades (food_ticket), grand strategy / basecamp quest "
+            "selection (strategy_select), quest map routes (quest_map / quest_map_fork), and battle result, "
             "plus optional `save_slots` summary when exposed by the adapter."
         ),
     )
@@ -160,7 +162,8 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             "(`say`, `say_kind`) -> wait for speech (`wait_for_speech`: 'finished' | 'started' | 'none') "
             "-> execute action ('start_battle', 'advance_map', 'pick_card', 'apply_party_ops', "
             "'set_auto_result', 'fast_forward', 'title_action', 'cp_select', 'dialog_choice', "
-            "'save_game', 'load_game', 'refresh_saves', or 'set_auto_skip_unread') -> optionally auto-advance "
+            "'save_game', 'load_game', 'refresh_saves', 'set_auto_skip_unread', 'select_quest', "
+            "or 'food_action') -> optionally auto-advance "
             "consecutive single-path `quest_map` tiles (`fast_forward_max_tiles > 0`). "
             "Note: `save_game` and `load_game` strictly require `confirmed=True` and `slot >= 0`."
         ),
@@ -186,6 +189,10 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
         slot: int = -1,
         confirmed: bool = False,
         auto_skip_unread: Optional[bool] = None,
+        quest_index: int = -1,
+        quest_id: int = 0,
+        food_op: str = "pick_card",
+        card_index: int = -1,
     ) -> Dict[str, Any]:
         return svc.advance_world(
             action=action,
@@ -208,6 +215,10 @@ def build_mcp_server(service: Optional[BattleSessionService] = None) -> Any:
             slot=slot,
             confirmed=confirmed,
             auto_skip_unread=auto_skip_unread,
+            quest_index=quest_index,
+            quest_id=quest_id,
+            food_op=food_op,
+            card_index=card_index,
         )
 
     @server.tool(

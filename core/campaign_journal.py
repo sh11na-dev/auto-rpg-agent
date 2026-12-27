@@ -60,6 +60,9 @@ class CampaignJournal:
     recent_decisions: List[Dict[str, str]] = field(default_factory=list)
     lessons: List[str] = field(default_factory=list)
     next_goal: str = ""
+    last_human_dead_pct: float = 0.0
+    last_countries_summary: str = ""
+    last_saved_turn: int = 0
     base_dir: Path = field(default_factory=lambda: DEFAULT_JOURNAL_DIR)
 
     def __post_init__(self) -> None:
@@ -70,6 +73,9 @@ class CampaignJournal:
         self.cp_bonuses = [str(x).strip() for x in self.cp_bonuses if str(x).strip()]
         self.lessons = [str(x).strip() for x in self.lessons if str(x).strip()][-MAX_LESSONS:]
         self.recent_decisions = list(self.recent_decisions)[-MAX_RECENT_DECISIONS:]
+        self.last_human_dead_pct = round(max(0.0, float(self.last_human_dead_pct or 0.0)), 2)
+        self.last_countries_summary = _clean_text(self.last_countries_summary, 160)
+        self.last_saved_turn = max(0, int(self.last_saved_turn or 0))
 
     @staticmethod
     def slot_path(slot: int, base_dir: str | Path = DEFAULT_JOURNAL_DIR) -> Path:
@@ -112,6 +118,9 @@ class CampaignJournal:
             recent_decisions=decisions[-MAX_RECENT_DECISIONS:],
             lessons=[str(x) for x in (data.get("lessons") or []) if str(x).strip()][-MAX_LESSONS:],
             next_goal=str(data.get("next_goal") or ""),
+            last_human_dead_pct=float(data.get("last_human_dead_pct", 0.0) or 0.0),
+            last_countries_summary=str(data.get("last_countries_summary") or ""),
+            last_saved_turn=int(data.get("last_saved_turn", 0) or 0),
             base_dir=Path(base_dir),
         )
 
@@ -174,6 +183,9 @@ class CampaignJournal:
             "recent_decisions": list(self.recent_decisions[-MAX_RECENT_DECISIONS:]),
             "lessons": list(self.lessons[-MAX_LESSONS:]),
             "next_goal": self.next_goal,
+            "last_human_dead_pct": self.last_human_dead_pct,
+            "last_countries_summary": self.last_countries_summary,
+            "last_saved_turn": self.last_saved_turn,
         }
 
     def save(self, slot: Optional[int] = None) -> Path:
@@ -236,7 +248,51 @@ class CampaignJournal:
             self.record_lesson(lesson)
         self.updated_at = _now_ts()
 
-    def to_prompt_summary(self, max_chars: int = 450) -> str:
+    def update_strategy_snapshot(
+        self,
+        *,
+        turn: Optional[int] = None,
+        human_dead_pct: Optional[float] = None,
+        countries: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Record latest grand-strategy situation (turn, human casualty %, four-nation status)."""
+        if turn is not None:
+            self.current_turn = max(0, int(turn))
+        if human_dead_pct is not None:
+            self.last_human_dead_pct = round(max(0.0, float(human_dead_pct)), 2)
+        if countries is not None:
+            chunks: List[str] = []
+            for idx, item in enumerate(countries):
+                if not isinstance(item, dict):
+                    continue
+                cname = _clean_text(item.get("name") or f"国{item.get('index', idx)}", 12)
+                if bool(item.get("is_dead")):
+                    chunks.append(f"{cname}(陷落)")
+                    continue
+                war_state = _clean_text(item.get("war_state") or "", 10)
+                p_army = int(item.get("player_army", 0) or 0)
+                e_army = int(item.get("enemy_army", 0) or 0)
+                adm_dead = int(item.get("admiral_dead", 0) or 0)
+                bits: List[str] = []
+                if war_state:
+                    bits.append(war_state)
+                if p_army > 0 or e_army > 0:
+                    bits.append(f"{p_army}v{e_army}")
+                if adm_dead > 0:
+                    bits.append(f"杀魔{adm_dead}")
+                chunks.append(f"{cname}({','.join(bits)})" if bits else cname)
+            self.last_countries_summary = _clean_text("、".join(chunks), 160)
+        self.updated_at = _now_ts()
+
+    def mark_saved_turn(self, turn: int) -> None:
+        """Record the strategy turn on which the player last saved."""
+        t = max(0, int(turn or 0))
+        self.last_saved_turn = t
+        if t > self.current_turn:
+            self.current_turn = t
+        self.updated_at = _now_ts()
+
+    def to_prompt_summary(self, max_chars: int = 520) -> str:
         """Render a bounded, compact strategic summary safe for LLM prompt injection."""
         limit = max(60, int(max_chars))
         parts: List[str] = []
@@ -250,6 +306,14 @@ class CampaignJournal:
             header_bits.append(self.difficulty_mode)
         if header_bits:
             parts.append("周目:" + "/".join(header_bits))
+
+        strat_bits: List[str] = []
+        if self.last_human_dead_pct > 0.0:
+            strat_bits.append(f"死亡{self.last_human_dead_pct:.1f}%")
+        if self.last_countries_summary:
+            strat_bits.append(_clean_text(self.last_countries_summary, 110))
+        if strat_bits:
+            parts.append("局势:" + " ".join(strat_bits))
 
         if self.next_goal:
             parts.append(f"目标:{_clean_text(self.next_goal, 60)}")
